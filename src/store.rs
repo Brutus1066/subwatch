@@ -94,12 +94,13 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            private_dir(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         }
+        // Made private before SQLite opens it, so there is no moment when
+        // others could read it.
+        private_file(path).map_err(|e| format!("could not create {}: {e}", path.display()))?;
         let db = Connection::open(path)
             .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-        private(path);
         db.busy_timeout(std::time::Duration::from_secs(10))
             .and_then(|()| db.execute_batch("PRAGMA foreign_keys = ON;"))
             .and_then(|()| db.execute_batch(SCHEMA))
@@ -367,16 +368,42 @@ fn sql(error: rusqlite::Error) -> String {
     format!("the subwatch file could not be read or written: {error}")
 }
 
-/// Webhook addresses are secrets, so only the owner may read the file.
+/// Webhook addresses are secrets, so only the owner may read the folder
+/// subwatch creates and the file. An existing folder is left as it is.
 #[cfg(unix)]
-fn private(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
-/// On Windows the file is in the user's own AppData, which others cannot read.
+#[cfg(unix)]
+fn private_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// On Windows the default file is in the user's own AppData, which others
+/// cannot read; the README warns about `--db` in a shared folder.
 #[cfg(not(unix))]
-fn private(_: &Path) {}
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+#[cfg(not(unix))]
+fn private_file(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -463,6 +490,18 @@ mod tests {
         assert_eq!(row.baseline.as_deref(), Some("t2"));
         assert_eq!(row.cursor.as_deref(), Some("42"));
         assert_eq!(row.last_problem, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("s.db");
+        Store::open(&path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
     }
 
     #[test]

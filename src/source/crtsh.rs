@@ -117,12 +117,14 @@ fn short(error: &postgres::Error) -> String {
             None => error.to_string(),
         },
     };
-    text.lines()
+    let line: String = text
+        .lines()
         .next()
         .unwrap_or("")
         .chars()
         .take(160)
-        .collect()
+        .collect();
+    crate::report::clean(&line)
 }
 
 #[cfg(test)]
@@ -165,6 +167,11 @@ mod tests {
         assert!(website(&web, &domain(), true).is_err());
         web.answer("https://crt.sh/", 404, "");
         assert!(website(&web, &domain(), true).is_err());
+    }
+
+    #[test]
+    fn database_messages_are_cleaned() {
+        assert_eq!(crate::report::clean("a\u{202e}b\u{200b}c\x1b"), "a b c ");
     }
 
     #[test]

@@ -20,7 +20,9 @@ On Linux:
 curl -fsSL https://raw.githubusercontent.com/Brutus1066/subwatch/main/install.sh | sh
 ```
 
-Both download the newest release, check its SHA-256, and put `subwatch` on your PATH so it runs from any terminal: `%LOCALAPPDATA%\Programs\subwatch` on Windows, `~/.local/bin` on Linux. Run them again to update. No administrator rights needed.
+Both download the newest release, check its SHA-256 against the release's list, and put `subwatch` on your PATH so it runs from any terminal: `%LOCALAPPDATA%\Programs\subwatch` on Windows, `~/.local/bin` on Linux. Run them again to update. No administrator rights needed.
+
+Every release file has a signed build attestation; with [`gh`](https://cli.github.com) you can check one with `gh attestation verify FILE --repo Brutus1066/subwatch`.
 
 Or download a file from [Releases](https://github.com/Brutus1066/subwatch/releases), or build it with Rust 1.89 or newer, on any system:
 
@@ -95,6 +97,8 @@ On Windows, use Task Scheduler with `subwatch.exe run`, or keep `subwatch watch`
 
 If no source can answer for a domain it is reported **NOT CHECKED**, never as "nothing new".
 
+Someone on the network path to the crt.sh database could add or hide names in its answer. They can only be valid names under your domain, and the website or Cert Spotter would contradict them later. If you rely on the alerts, use `--no-database`.
+
 ## What it cannot do
 
 - It sees names that got a certificate. Internal names without one are missed.
@@ -104,7 +108,7 @@ If no source can answer for a domain it is reported **NOT CHECKED**, never as "n
 
 ## Your data
 
-Kept in one SQLite file: `%APPDATA%\kindware\subwatch\data\subwatch.db` on Windows, `~/.local/share/subwatch/subwatch.db` on Linux, or wherever `--db` or `SUBWATCH_DB` says. It holds your webhook addresses, so treat it as a password file. On Linux only you can read it. subwatch talks to the sources above, your alert services, and your DNS resolver if you ask for lookups. Nothing else.
+Kept in one SQLite file: `%APPDATA%\kindware\subwatch\data\subwatch.db` on Windows, `~/.local/share/subwatch/subwatch.db` on Linux, or wherever `--db` or `SUBWATCH_DB` says. It holds your webhook addresses, so treat it as a password file. On Linux only you can read it. On Windows the default folder is your own; if you point `--db` at a shared folder, check who else can read it. subwatch talks to the sources above, your alert services, and your DNS resolver if you ask for lookups. Nothing else.
 
 Only watch domains you own or are allowed to test.
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1 - 2026-12-10
+
+Hardening after a security review. Nothing exploitable was found.
+
+- On Linux the data file and the folder subwatch creates for it are private
+  from the moment they exist, not a moment later.
+- Messages from crt.sh's unencrypted database are cleaned before they reach
+  the screen or JSON.
+- The Windows installer keeps entries such as `%USERPROFILE%\bin` in your PATH
+  as they are, checks the release name before using it, and no longer uses
+  GitHub's API, whose hourly limit could stop it.
+
 ## 0.1.0 - 2026-12-10
 
 First release.

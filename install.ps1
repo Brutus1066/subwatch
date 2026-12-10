@@ -11,8 +11,15 @@ $ProgressPreference = 'SilentlyContinue'
     $repo = 'Brutus1066/subwatch'
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\subwatch'
 
-    $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
-    $tag = $release.tag_name
+    # GitHub's page for the newest release redirects to its tag. Unlike the
+    # API, it has no hourly limit for computers without a login.
+    $request = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
+    $request.AllowAutoRedirect = $false
+    $request.Method = 'HEAD'
+    $request.UserAgent = 'kindware-installer'
+    $response = $request.GetResponse()
+    try { $tag = ([string]$response.Headers['Location']).Split('/')[-1] } finally { $response.Close() }
+    if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Could not find the newest release.' }
     $file = "subwatch-$tag-windows-x64.zip"
     $base = "https://github.com/$repo/releases/download/$tag"
 
@@ -41,11 +48,22 @@ $ProgressPreference = 'SilentlyContinue'
         Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $parts = @($userPath -split ';' | Where-Object { $_ })
-    if ($parts -notcontains $dir) {
-        [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'User')
-        Write-Host "Added $dir to your PATH."
+    # Read and write the raw value, so that entries such as %USERPROFILE%\bin
+    # stay as they are instead of being saved expanded.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $raw = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $parts = @($raw -split ';' | Where-Object { $_ })
+        $expanded = @($parts | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') })
+        if ($expanded -notcontains $dir) {
+            $key.SetValue('Path', (($parts + $dir) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            # Tells Windows the environment changed, so new terminals see it.
+            [Environment]::SetEnvironmentVariable('KINDWARE_INSTALL', $null, 'User')
+            Write-Host "Added $dir to your PATH."
+        }
+    }
+    finally {
+        $key.Close()
     }
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
