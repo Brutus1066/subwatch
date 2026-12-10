@@ -8,7 +8,7 @@ description = "Get told once when a new subdomain of a domain you watch appears 
 repository = "https://github.com/Brutus1066/subwatch"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-keywords = ["subdomain", "certificate-transparency", "recon", "monitoring", "crtsh"]
+keywords = ["subdomain", "certificate", "recon", "monitoring", "crtsh"]
 categories = ["command-line-utilities"]
 include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
