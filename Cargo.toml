@@ -1,0 +1,32 @@
+[package]
+name = "subwatch"
+version = "0.1.0"
+authors = ["LAZYFROG"]
+edition = "2024"
+rust-version = "1.89"
+description = "Get told once when a new subdomain of a domain you watch appears in Certificate Transparency logs."
+repository = "https://github.com/Brutus1066/subwatch"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["subdomain", "certificate-transparency", "recon", "monitoring", "crtsh"]
+categories = ["command-line-utilities"]
+include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
+
+[dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
+clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+postgres = "0.19.15"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

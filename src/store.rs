@@ -1,0 +1,477 @@
+//! What subwatch remembers, in one SQLite file: the domains, every name ever
+//! seen for them, where to send news, and what has not been sent yet.
+//! Names are never forgotten, so a source that misses some for a day cannot
+//! make them "new" again the next.
+
+use crate::name::{Domain, Found};
+use crate::source::Source;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS domains (
+    name TEXT PRIMARY KEY,
+    added TEXT NOT NULL,
+    baseline TEXT,
+    last_check TEXT,
+    last_problem TEXT,
+    cursor TEXT
+);
+CREATE TABLE IF NOT EXISTS names (
+    domain TEXT NOT NULL REFERENCES domains(name) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    wildcard INTEGER NOT NULL,
+    first_seen TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (domain, name)
+);
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    extra TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS pending (
+    channel INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (channel, domain, name),
+    FOREIGN KEY (domain, name) REFERENCES names(domain, name) ON DELETE CASCADE
+);
+PRAGMA user_version = 1;
+";
+
+pub struct Store {
+    db: Connection,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainRow {
+    pub domain: Domain,
+    pub added: String,
+    /// When the first full look was taken. Until then nothing is news.
+    pub baseline: Option<String>,
+    pub last_check: Option<String>,
+    pub last_problem: Option<String>,
+    /// Where Cert Spotter carries on.
+    pub cursor: Option<String>,
+    pub names: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameRow {
+    pub domain: String,
+    pub name: String,
+    pub wildcard: bool,
+    pub first_seen: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Channel {
+    pub id: i64,
+    pub kind: String,
+    /// A webhook address or token: secret, never printed in full.
+    pub target: String,
+    /// Such as a Telegram chat id or an ntfy topic.
+    pub extra: String,
+}
+
+/// Held for as long as a run lasts, so that two cannot overlap.
+pub struct RunLock(#[allow(dead_code)] File);
+
+impl Store {
+    pub fn default_path() -> Result<PathBuf, String> {
+        if let Some(path) = std::env::var_os("SUBWATCH_DB").filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(path));
+        }
+        let dirs = directories::ProjectDirs::from("dev", "kindware", "subwatch")
+            .ok_or("could not find your home folder; set SUBWATCH_DB to a file path")?;
+        Ok(dirs.data_dir().join("subwatch.db"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        }
+        let db = Connection::open(path)
+            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        private(path);
+        db.busy_timeout(std::time::Duration::from_secs(10))
+            .and_then(|()| db.execute_batch("PRAGMA foreign_keys = ON;"))
+            .and_then(|()| db.execute_batch(SCHEMA))
+            .map_err(|e| format!("{} is not a subwatch file: {e}", path.display()))?;
+        Ok(Self {
+            db,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fails at once if another run holds it.
+    pub fn lock(&self) -> Result<RunLock, String> {
+        let path = self.path.with_extension("lock");
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+        file.try_lock().map_err(|_| {
+            "another subwatch run is still going; wait for it to finish".to_string()
+        })?;
+        Ok(RunLock(file))
+    }
+
+    /// Whether it was new.
+    pub fn add_domain(&self, domain: &Domain, now: &str) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute(
+                "INSERT OR IGNORE INTO domains (name, added) VALUES (?1, ?2)",
+                params![domain.as_str(), now],
+            )
+            .map_err(sql)?;
+        Ok(changed == 1)
+    }
+
+    /// Whether it was watched. Its names go too.
+    pub fn remove_domain(&self, domain: &Domain) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute("DELETE FROM domains WHERE name = ?1", [domain.as_str()])
+            .map_err(sql)?;
+        Ok(changed == 1)
+    }
+
+    pub fn domains(&self) -> Result<Vec<DomainRow>, String> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT d.name, d.added, d.baseline, d.last_check, d.last_problem, d.cursor,
+                        (SELECT count(*) FROM names n WHERE n.domain = d.name)
+                 FROM domains d ORDER BY d.name",
+            )
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .map_err(sql)?;
+        let mut list = Vec::new();
+        for row in rows {
+            let (name, added, baseline, last_check, last_problem, cursor, names) =
+                row.map_err(sql)?;
+            // Only what Domain::parse accepted was ever stored; anything else
+            // means the file was edited, so it is skipped rather than trusted.
+            if let Ok(domain) = Domain::parse(&name) {
+                list.push(DomainRow {
+                    domain,
+                    added,
+                    baseline,
+                    last_check,
+                    last_problem,
+                    cursor,
+                    names,
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    /// Stores what was found. Returns the names never seen before, unless
+    /// this is the first look, when everything is simply recorded. New names
+    /// wait in `pending` for every channel until they are sent.
+    pub fn record(
+        &mut self,
+        domain: &Domain,
+        found: &[(Found, Source)],
+        now: &str,
+        first_look: bool,
+    ) -> Result<Vec<NameRow>, String> {
+        let tx = self.db.transaction().map_err(sql)?;
+        let mut new = Vec::new();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO names (domain, name, wildcard, first_seen, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(sql)?;
+            let mut queue = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO pending (channel, domain, name)
+                     SELECT id, ?1, ?2 FROM channels",
+                )
+                .map_err(sql)?;
+            for (name, source) in found {
+                let params = params![domain.as_str(), name.name, name.wildcard, now, source.id()];
+                if insert.execute(params).map_err(sql)? == 1 && !first_look {
+                    queue
+                        .execute(params![domain.as_str(), name.name])
+                        .map_err(sql)?;
+                    new.push(NameRow {
+                        domain: domain.to_string(),
+                        name: name.name.clone(),
+                        wildcard: name.wildcard,
+                        first_seen: now.into(),
+                        source: source.id().into(),
+                    });
+                }
+            }
+        }
+        tx.commit().map_err(sql)?;
+        Ok(new)
+    }
+
+    /// After every check, whatever happened. `checked` sets the first look
+    /// as done.
+    pub fn checked(
+        &self,
+        domain: &Domain,
+        now: &str,
+        checked: bool,
+        problem: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE domains SET last_check = ?2, last_problem = ?3,
+                    cursor = coalesce(?4, cursor),
+                    baseline = CASE WHEN ?5 THEN coalesce(baseline, ?2) ELSE baseline END
+                 WHERE name = ?1",
+                params![domain.as_str(), now, problem, cursor, checked],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Names first seen on or after `since` (an RFC 3339 time), newest first.
+    pub fn seen(&self, domain: Option<&Domain>, since: &str) -> Result<Vec<NameRow>, String> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT domain, name, wildcard, first_seen, source FROM names
+                 WHERE (?1 IS NULL OR domain = ?1) AND first_seen >= ?2
+                 ORDER BY first_seen DESC, domain, name",
+            )
+            .map_err(sql)?;
+        let rows = statement
+            .query_map(params![domain.map(Domain::as_str), since], name_row)
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    pub fn add_channel(&self, kind: &str, target: &str, extra: &str) -> Result<i64, String> {
+        self.db
+            .execute(
+                "INSERT INTO channels (kind, target, extra) VALUES (?1, ?2, ?3)",
+                params![kind, target, extra],
+            )
+            .map_err(sql)?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn remove_channel(&self, id: i64) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute("DELETE FROM channels WHERE id = ?1", [id])
+            .map_err(sql)?;
+        Ok(changed == 1)
+    }
+
+    pub fn channels(&self) -> Result<Vec<Channel>, String> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, kind, target, extra FROM channels ORDER BY id")
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(Channel {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    target: row.get(2)?,
+                    extra: row.get(3)?,
+                })
+            })
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    /// What this channel has not been told yet, oldest first.
+    pub fn pending(&self, channel: i64) -> Result<Vec<NameRow>, String> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT n.domain, n.name, n.wildcard, n.first_seen, n.source
+                 FROM pending p JOIN names n ON n.domain = p.domain AND n.name = p.name
+                 WHERE p.channel = ?1 ORDER BY n.first_seen, n.domain, n.name",
+            )
+            .map_err(sql)?;
+        let rows = statement.query_map([channel], name_row).map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    pub fn mark_sent(&mut self, channel: i64, names: &[NameRow]) -> Result<(), String> {
+        let tx = self.db.transaction().map_err(sql)?;
+        {
+            let mut delete = tx
+                .prepare("DELETE FROM pending WHERE channel = ?1 AND domain = ?2 AND name = ?3")
+                .map_err(sql)?;
+            for row in names {
+                delete
+                    .execute(params![channel, row.domain, row.name])
+                    .map_err(sql)?;
+            }
+        }
+        tx.commit().map_err(sql)
+    }
+
+    pub fn first_seen_of(&self, domain: &Domain, name: &str) -> Result<Option<String>, String> {
+        self.db
+            .query_row(
+                "SELECT first_seen FROM names WHERE domain = ?1 AND name = ?2",
+                params![domain.as_str(), name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)
+    }
+}
+
+fn name_row(row: &rusqlite::Row) -> rusqlite::Result<NameRow> {
+    Ok(NameRow {
+        domain: row.get(0)?,
+        name: row.get(1)?,
+        wildcard: row.get(2)?,
+        first_seen: row.get(3)?,
+        source: row.get(4)?,
+    })
+}
+
+fn sql(error: rusqlite::Error) -> String {
+    format!("the subwatch file could not be read or written: {error}")
+}
+
+/// Webhook addresses are secrets, so only the owner may read the file.
+#[cfg(unix)]
+fn private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+/// On Windows the file is in the user's own AppData, which others cannot read.
+#[cfg(not(unix))]
+fn private(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(name: &str) -> (Found, Source) {
+        let wildcard = name.starts_with("*.");
+        let found = Found {
+            name: name.into(),
+            wildcard,
+        };
+        (found, Source::CrtSh)
+    }
+
+    fn names(rows: &[NameRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn names_are_news_once_and_never_on_the_first_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("s.db")).unwrap();
+        let d = Domain::parse("example.com").unwrap();
+        assert!(store.add_domain(&d, "2026-01-01T00:00:00Z").unwrap());
+        assert!(!store.add_domain(&d, "2026-01-02T00:00:00Z").unwrap());
+        let discord = store.add_channel("discord", "https://x", "").unwrap();
+
+        let first = [found("a.example.com"), found("b.example.com")];
+        assert!(
+            store
+                .record(&d, &first, "2026-01-01T01:00:00Z", true)
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .checked(&d, "2026-01-01T01:00:00Z", true, None, None)
+            .unwrap();
+        assert!(store.pending(discord).unwrap().is_empty());
+
+        // b went missing from a flaky source, then came back: not news.
+        let second = [found("a.example.com"), found("c.example.com")];
+        let new = store
+            .record(&d, &second, "2026-01-02T00:00:00Z", false)
+            .unwrap();
+        assert_eq!(names(&new), ["c.example.com"]);
+        let third = [found("b.example.com"), found("*.d.example.com")];
+        let new = store
+            .record(&d, &third, "2026-01-03T00:00:00Z", false)
+            .unwrap();
+        assert_eq!(names(&new), ["*.d.example.com"]);
+        assert!(new[0].wildcard);
+
+        let waiting = store.pending(discord).unwrap();
+        assert_eq!(names(&waiting), ["c.example.com", "*.d.example.com"]);
+        store.mark_sent(discord, &waiting[..1]).unwrap();
+        assert_eq!(names(&store.pending(discord).unwrap()), ["*.d.example.com"]);
+
+        let rows = store.domains().unwrap();
+        assert_eq!(rows[0].names, 4);
+        assert_eq!(rows[0].baseline.as_deref(), Some("2026-01-01T01:00:00Z"));
+        let recent = store.seen(Some(&d), "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(names(&recent), ["*.d.example.com", "c.example.com"]);
+
+        assert!(store.remove_domain(&d).unwrap());
+        assert!(store.pending(discord).unwrap().is_empty());
+        assert!(store.seen(None, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_first_look_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        let d = Domain::parse("example.com").unwrap();
+        store.add_domain(&d, "t0").unwrap();
+        store
+            .checked(&d, "t1", false, Some("crt.sh is busy"), None)
+            .unwrap();
+        let row = &store.domains().unwrap()[0];
+        assert_eq!(row.baseline, None);
+        assert_eq!(row.last_problem.as_deref(), Some("crt.sh is busy"));
+        store.checked(&d, "t2", true, None, Some("42")).unwrap();
+        store.checked(&d, "t3", true, None, None).unwrap();
+        let row = &store.domains().unwrap()[0];
+        assert_eq!(row.baseline.as_deref(), Some("t2"));
+        assert_eq!(row.cursor.as_deref(), Some("42"));
+        assert_eq!(row.last_problem, None);
+    }
+
+    #[test]
+    fn two_runs_cannot_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        let held = store.lock().unwrap();
+        assert!(store.lock().is_err());
+        drop(held);
+        assert!(store.lock().is_ok());
+    }
+}
