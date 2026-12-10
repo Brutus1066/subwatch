@@ -1,9 +1,12 @@
 //! What the user sees.
 
 use crate::check::{Outcome, State};
-use crate::store::{DomainRow, NameRow};
+use crate::notify::{self, Delivery};
+use crate::resolve::Dns;
+use crate::store::{Channel, DomainRow, NameRow};
 use anstyle::{AnsiColor, Style};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// The address to open, or `None` for a wildcard, which has no page.
@@ -15,7 +18,7 @@ fn style(color: AnsiColor) -> Style {
     Style::new().bold().fg_color(Some(color.into()))
 }
 
-fn name_line(out: &mut String, row: &NameRow, with_domain: bool) {
+fn name_line(out: &mut String, row: &NameRow, with_domain: bool, dns: Option<&Dns>) {
     let dim = Style::new().dimmed();
     let shown = match link(&row.name) {
         Some(url) => url,
@@ -31,16 +34,19 @@ fn name_line(out: &mut String, row: &NameRow, with_domain: bool) {
     } else {
         String::new()
     };
+    let found = dns
+        .map(|d| format!("  [{}]", d.short()))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {}  {dim}{domain}{when}, {}{dim:#}",
+        "  {}{found}  {dim}{domain}{when}, {}{dim:#}",
         clean(&shown),
         row.source
     );
 }
 
 /// The result of `run`: news first, then the quiet ones, then problems.
-pub fn run_text(outcomes: &[Outcome]) -> String {
+pub fn run_text(outcomes: &[Outcome], dns: &BTreeMap<String, Dns>) -> String {
     let mut out = String::new();
     let mut order: Vec<&Outcome> = outcomes.iter().collect();
     order.sort_by_key(|o| {
@@ -74,7 +80,7 @@ pub fn run_text(outcomes: &[Outcome]) -> String {
                     "{bold}{domain}{bold:#}  {green}{count} {noun}{green:#}"
                 );
                 for row in &outcome.new {
-                    name_line(&mut out, row, false);
+                    name_line(&mut out, row, false, dns.get(&row.name));
                 }
             }
             _ => {
@@ -110,7 +116,12 @@ fn name_json(row: &NameRow) -> Value {
     })
 }
 
-pub fn run_json(outcomes: &[Outcome], now: &str) -> String {
+pub fn run_json(
+    outcomes: &[Outcome],
+    dns: &BTreeMap<String, Dns>,
+    deliveries: &[Delivery],
+    now: &str,
+) -> String {
     let domains: Vec<Value> = outcomes
         .iter()
         .map(|o| {
@@ -123,7 +134,13 @@ pub fn run_json(outcomes: &[Outcome], now: &str) -> String {
                 },
                 "first_look": o.first_look,
                 "found": o.found,
-                "new": o.new.iter().map(name_json).collect::<Vec<_>>(),
+                "new": o.new.iter().map(|row| {
+                    let mut value = name_json(row);
+                    if let Some(found) = dns.get(&row.name) {
+                        value["dns"] = dns_json(found);
+                    }
+                    value
+                }).collect::<Vec<_>>(),
                 "answered": o.answered.iter().map(|s| s.id()).collect::<Vec<_>>(),
                 "problems": o.failures.iter()
                     .map(|(s, why)| json!({ "source": s.id(), "problem": why }))
@@ -131,7 +148,15 @@ pub fn run_json(outcomes: &[Outcome], now: &str) -> String {
             })
         })
         .collect();
-    format!("{:#}\n", json!({ "checked_at": now, "domains": domains }))
+    let sent: Vec<Value> = deliveries
+        .iter()
+        .map(|d| {
+            json!({ "id": d.id, "kind": d.kind, "sent": d.sent,
+                    "left": d.left, "problem": d.problem })
+        })
+        .collect();
+    let all = json!({ "checked_at": now, "domains": domains, "notifications": sent });
+    format!("{all:#}\n")
 }
 
 pub fn domains_text(rows: &[DomainRow]) -> String {
@@ -180,7 +205,7 @@ pub fn domains_json(rows: &[DomainRow]) -> String {
 pub fn names_text(rows: &[NameRow], with_domain: bool) -> String {
     let mut out = String::new();
     for row in rows {
-        name_line(&mut out, row, with_domain);
+        name_line(&mut out, row, with_domain, None);
     }
     if rows.is_empty() {
         out.push_str("Nothing in that time.\n");
@@ -190,6 +215,51 @@ pub fn names_text(rows: &[NameRow], with_domain: bool) -> String {
 
 pub fn names_json(rows: &[NameRow]) -> String {
     format!("{:#}\n", Value::Array(rows.iter().map(name_json).collect()))
+}
+
+fn dns_json(dns: &Dns) -> Value {
+    match dns {
+        Dns::Addresses(all) => json!({ "addresses": all, "wildcard": false }),
+        Dns::Wildcard(all) => json!({ "addresses": all, "wildcard": true }),
+        Dns::None => json!({ "addresses": [], "wildcard": false }),
+    }
+}
+
+pub fn deliveries_text(deliveries: &[Delivery]) -> String {
+    let mut out = String::new();
+    for d in deliveries {
+        if d.sent > 0 {
+            let noun = if d.sent == 1 { "name" } else { "names" };
+            let _ = writeln!(out, "Sent {} {noun} to {} #{}.", d.sent, d.kind, d.id);
+        }
+        if let Some(why) = &d.problem {
+            let yellow = style(AnsiColor::Yellow);
+            let _ = writeln!(
+                out,
+                "{yellow}{} #{} not delivered{yellow:#}: {}. {} waiting for the next run.",
+                d.kind,
+                d.id,
+                clean(why),
+                d.left
+            );
+        } else if d.left > 0 {
+            let _ = writeln!(out, "{} #{}: {} more next run.", d.kind, d.id, d.left);
+        }
+    }
+    out
+}
+
+pub fn channels_text(channels: &[Channel]) -> String {
+    if channels.is_empty() {
+        return "No alerts are set up. Add one: subwatch notify add discord -\n".into();
+    }
+    channels
+        .iter()
+        .map(|c| {
+            let secret = clean(&notify::redact(c));
+            format!("{:>3}  {:<9} {secret}\n", c.id, clean(&c.kind))
+        })
+        .collect()
 }
 
 fn short_time(time: &str) -> String {

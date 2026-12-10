@@ -53,7 +53,8 @@ fn reply(response: ureq::http::Response<ureq::Body>) -> Result<Reply, String> {
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse().ok());
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|seconds| seconds.ceil().clamp(0.0, 86400.0) as u64);
     let mut body = Vec::new();
     response
         .into_body()

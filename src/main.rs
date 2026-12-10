@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,7 +7,9 @@ use std::time::Duration;
 use subwatch::check::{self, Fetcher, Settings, State};
 use subwatch::http::Https;
 use subwatch::name::Domain;
+use subwatch::notify::{self, Kind};
 use subwatch::report;
+use subwatch::resolve::{self, Dns};
 use subwatch::source::crtsh;
 use subwatch::store::{DomainRow, NameRow, Store};
 
@@ -18,7 +20,9 @@ use subwatch::store::{DomainRow, NameRow, Store};
     version,
     after_help = "Examples:
   subwatch add example.com
+  subwatch notify add discord -        (then paste the address)
   subwatch run
+  subwatch watch --every 6h
   subwatch seen --since 7d
   subwatch scan example.com"
 )]
@@ -49,13 +53,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check every watched domain once and show what is new
+    /// Check every watched domain once, show what is new and send alerts
     Run {
         #[command(flatten)]
-        sources: Sources,
+        run: RunOptions,
         #[arg(long)]
         json: bool,
     },
+    /// Run again and again, for systems without cron
+    Watch {
+        /// Time between runs, such as 6h or 1d; at least 1h
+        #[arg(long, default_value = "6h", value_parser = every)]
+        every: Duration,
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Where alerts for new names are sent
+    #[command(subcommand)]
+    Notify(Notify),
     /// Names recorded since a time, newest first
     Seen {
         /// Only this domain
@@ -79,6 +94,53 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Notify {
+    /// Add a place; give - as a secret to type or pipe it instead
+    #[command(subcommand)]
+    Add(Add),
+    /// The places set up, with secrets hidden
+    List,
+    /// Remove one by its number
+    Remove { id: i64 },
+    /// Send a test message to every place
+    Test,
+}
+
+#[derive(Subcommand)]
+enum Add {
+    /// A Discord channel webhook address
+    Discord { address: String },
+    /// A Slack incoming webhook address
+    Slack { address: String },
+    /// A Telegram bot token and a chat id
+    Telegram {
+        token: String,
+        #[arg(allow_hyphen_values = true)]
+        chat: String,
+    },
+    /// An ntfy topic
+    Ntfy {
+        topic: String,
+        #[arg(long, default_value = "https://ntfy.sh")]
+        server: String,
+    },
+    /// Any address; gets a JSON body with the text and the names
+    Webhook { address: String },
+}
+
+#[derive(Args, Clone)]
+struct RunOptions {
+    /// Look up the DNS records of new names
+    #[arg(long)]
+    resolve: bool,
+    /// Alert only for names with a DNS record; others wait up to 14 days
+    #[arg(long)]
+    only_live: bool,
+    #[command(flatten)]
+    sources: Sources,
 }
 
 #[derive(Args, Clone)]
@@ -147,7 +209,7 @@ fn run(cli: Cli) -> Result<String, String> {
                     plural(rows.len(), "domain")
                 ));
                 let outcomes = check_rows(&mut store, &rows, &sources.settings())?;
-                out.push_str(&report::run_text(&outcomes));
+                out.push_str(&report::run_text(&outcomes, &BTreeMap::new()));
                 if outcomes.iter().any(|o| o.state != State::Checked) {
                     out.push_str(
                         "The first look is not finished; the next run tries again, \
@@ -180,20 +242,23 @@ fn run(cli: Cli) -> Result<String, String> {
                 report::domains_text(&rows)
             })
         }
-        Command::Run { sources, json } => {
+        Command::Run { run, json } => {
             let mut store = open()?;
-            let _lock = store.lock()?;
-            let rows = store.domains()?;
-            if !rows.is_empty() {
-                progress(&format!("Checking {}...", plural(rows.len(), "domain")));
-            }
-            let outcomes = check_rows(&mut store, &rows, &sources.settings())?;
-            Ok(if json {
-                report::run_json(&outcomes, &now())
-            } else {
-                report::run_text(&outcomes)
-            })
+            run_once(&mut store, &run, json)
         }
+        Command::Watch { every, run } => loop {
+            // Opened each round, so other commands work in between.
+            let round = open().and_then(|mut store| run_once(&mut store, &run, false));
+            let mut out = anstream::stdout().lock();
+            let _ = match round {
+                Ok(text) => write!(out, "--- {}\n{text}", now()),
+                Err(why) => writeln!(out, "--- {}\nerror: {}", now(), report::clean(&why)),
+            };
+            let _ = out.flush();
+            drop(out);
+            std::thread::sleep(every);
+        },
+        Command::Notify(command) => notify_command(&open()?, command),
         Command::Seen {
             domain,
             since,
@@ -214,6 +279,103 @@ fn run(cli: Cli) -> Result<String, String> {
             json,
         } => scan(&domain, current, &sources.settings(), json),
     }
+}
+
+fn run_once(store: &mut Store, options: &RunOptions, json: bool) -> Result<String, String> {
+    let _lock = store.lock()?;
+    let rows = store.domains()?;
+    if !rows.is_empty() {
+        progress(&format!("Checking {}...", plural(rows.len(), "domain")));
+    }
+    let outcomes = check_rows(store, &rows, &options.sources.settings())?;
+    let mut dns: BTreeMap<String, Dns> = BTreeMap::new();
+    if options.resolve || options.only_live {
+        let mut names: BTreeSet<String> = outcomes
+            .iter()
+            .flat_map(|o| o.new.iter().map(|r| r.name.clone()))
+            .collect();
+        // Names held back earlier are asked about again.
+        for channel in store.channels()? {
+            names.extend(store.pending(channel.id)?.into_iter().map(|r| r.name));
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        dns = resolve::resolve(&names, resolve::system);
+    }
+    let web = Https::new(Duration::from_secs(30), true);
+    let sent = notify::send_pending(store, &web, &dns, options.only_live, &now())?;
+    Ok(if json {
+        report::run_json(&outcomes, &dns, &sent, &now())
+    } else {
+        report::run_text(&outcomes, &dns) + &report::deliveries_text(&sent)
+    })
+}
+
+fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
+    match command {
+        Notify::Add(add) => {
+            let (kind, first, second) = match add {
+                Add::Discord { address } => (Kind::Discord, secret(address)?, String::new()),
+                Add::Slack { address } => (Kind::Slack, secret(address)?, String::new()),
+                Add::Webhook { address } => (Kind::Webhook, secret(address)?, String::new()),
+                Add::Telegram { token, chat } => (Kind::Telegram, secret(token)?, chat),
+                Add::Ntfy { topic, server } => (Kind::Ntfy, secret(topic)?, server),
+            };
+            let (target, extra) = notify::validate(kind, &first, &second)?;
+            let id = store.add_channel(kind.id(), &target, &extra)?;
+            Ok(format!(
+                "Added {} #{id}. Names found from now on are sent there. Try it: subwatch notify test\n",
+                kind.id()
+            ))
+        }
+        Notify::List => Ok(report::channels_text(&store.channels()?)),
+        Notify::Remove { id } => Ok(if store.remove_channel(id)? {
+            format!("Removed #{id}.\n")
+        } else {
+            format!("There is no #{id}.\n")
+        }),
+        Notify::Test => {
+            let channels = store.channels()?;
+            if channels.is_empty() {
+                return Ok(report::channels_text(&channels));
+            }
+            let web = Https::new(Duration::from_secs(30), true);
+            let mut out = String::new();
+            let mut failed = Vec::new();
+            for c in &channels {
+                match notify::send_test(&web, c) {
+                    Ok(()) => out.push_str(&format!("{} #{}: sent\n", c.kind, c.id)),
+                    Err(why) => failed.push(format!("{} #{}: {why}", c.kind, c.id)),
+                }
+            }
+            if failed.is_empty() {
+                Ok(out)
+            } else {
+                Err(failed.join("; "))
+            }
+        }
+    }
+}
+
+/// `-` reads the value from standard input, which keeps it out of the shell
+/// history.
+fn secret(value: String) -> Result<String, String> {
+    if value != "-" {
+        return Ok(value);
+    }
+    if std::io::stdin().is_terminal() {
+        eprint!("Paste it and press Enter: ");
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read it: {e}"))?;
+    Ok(line.trim().to_string())
+}
+
+fn every(text: &str) -> Result<Duration, String> {
+    parse_hours(text.trim())
+        .map(|hours| Duration::from_secs(hours.unsigned_abs() * 3600))
+        .ok_or_else(|| "give a time of at least 1h, such as 6h or 1d".into())
 }
 
 fn check_rows(
