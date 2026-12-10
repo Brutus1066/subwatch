@@ -5,8 +5,8 @@
 
 use crate::http::Web;
 use crate::resolve::Dns;
-use crate::store::{Channel, NameRow, Store};
-use serde_json::json;
+use crate::store::{Channel, NameRow, Store, Warning};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -151,7 +151,7 @@ struct Request {
 /// The request that carries `text`. Nothing may ping anyone, and no service
 /// may open the names to preview them, which would visit the very hosts being
 /// watched.
-fn request(channel: &Channel, text: &str, names: &[NameRow]) -> Result<Request, String> {
+fn request(channel: &Channel, text: &str, data: Value) -> Result<Request, String> {
     let kind = Kind::from_id(&channel.kind).ok_or("unknown kind of channel; remove it")?;
     // Edited by hand, the file must still not send anything unencrypted.
     validate(kind, &channel.target, &channel.extra)?;
@@ -193,23 +193,11 @@ fn request(channel: &Channel, text: &str, names: &[NameRow]) -> Result<Request, 
             text.to_string(),
         ),
         Kind::Webhook => {
-            let list: Vec<_> = names
-                .iter()
-                .map(|n| {
-                    json!({
-                        "domain": n.domain,
-                        "name": n.name,
-                        "wildcard": n.wildcard,
-                        "first_seen": n.first_seen,
-                        "source": n.source,
-                    })
-                })
-                .collect();
-            to(
-                target,
-                json,
-                json!({ "text": text, "new": list }).to_string(),
-            )
+            let mut body = json!({ "text": text, "new": [], "takeover": [] });
+            if let (Some(body), Value::Object(data)) = (body.as_object_mut(), data) {
+                body.extend(data);
+            }
+            to(target, json, body.to_string())
         }
     })
 }
@@ -234,6 +222,74 @@ fn deliver(web: &dyn Web, request: &Request) -> Result<(), String> {
             status => return Err(format!("it answered HTTP {status}")),
         }
     }
+}
+
+fn names_data(names: &[NameRow]) -> Value {
+    let list: Vec<_> = names
+        .iter()
+        .map(|n| {
+            json!({
+                "domain": n.domain,
+                "name": n.name,
+                "wildcard": n.wildcard,
+                "first_seen": n.first_seen,
+                "source": n.source,
+            })
+        })
+        .collect();
+    json!({ "new": list })
+}
+
+/// (domain, name, note) rows as messages, each with the rows it holds.
+fn takeover_messages(rows: &[Warning]) -> Vec<(String, Vec<Warning>)> {
+    let mut all: Vec<(String, Vec<Warning>)> = Vec::new();
+    for row in rows {
+        let entry = format!("  {}: {}", row.1, row.2);
+        match all.last_mut() {
+            Some((text, held)) if text.len() + entry.len() < MESSAGE => {
+                text.push('\n');
+                text.push_str(&entry);
+                held.push(row.clone());
+            }
+            _ => all.push((
+                format!("subwatch: check these now\n{entry}"),
+                vec![row.clone()],
+            )),
+        }
+    }
+    all
+}
+
+/// Sends the takeover warnings first: they matter most.
+fn send_takeovers(
+    store: &mut Store,
+    web: &dyn Web,
+    channel: &Channel,
+    delivery: &mut Delivery,
+) -> Result<bool, String> {
+    let rows = store.pending_takeovers(channel.id)?;
+    for (index, (text, held)) in takeover_messages(&rows)
+        .into_iter()
+        .take(MAX_MESSAGES)
+        .enumerate()
+    {
+        if index > 0 {
+            std::thread::sleep(PAUSE);
+        }
+        let list: Vec<_> = held
+            .iter()
+            .map(|(domain, name, note)| json!({ "domain": domain, "name": name, "warning": note }))
+            .collect();
+        let result =
+            request(channel, &text, json!({ "takeover": list })).and_then(|r| deliver(web, &r));
+        if let Err(why) = result {
+            delivery.problem = Some(why);
+            return Ok(false);
+        }
+        store.mark_takeovers_sent(channel.id, &held)?;
+        delivery.warnings += held.len();
+    }
+    Ok(true)
 }
 
 fn line(row: &NameRow, dns: &BTreeMap<String, Dns>) -> String {
@@ -280,6 +336,8 @@ pub struct Delivery {
     pub id: i64,
     pub kind: String,
     pub sent: usize,
+    /// Takeover warnings sent.
+    pub warnings: usize,
     /// Still waiting for a later run.
     pub left: usize,
     pub problem: Option<String>,
@@ -296,6 +354,15 @@ pub fn send_pending(
 ) -> Result<Vec<Delivery>, String> {
     let mut all = Vec::new();
     for channel in store.channels()? {
+        let mut delivery = Delivery {
+            id: channel.id,
+            kind: channel.kind.clone(),
+            sent: 0,
+            warnings: 0,
+            left: 0,
+            problem: None,
+        };
+        let warned = send_takeovers(store, web, &channel, &mut delivery)?;
         let mut rows = store.pending(channel.id)?;
         let mut waiting = 0;
         if only_live {
@@ -308,22 +375,19 @@ pub fn send_pending(
             waiting = kept.len();
             rows = live;
         }
-        if rows.is_empty() {
+        delivery.left = rows.len() + waiting;
+        if !warned || rows.is_empty() {
+            if delivery.warnings > 0 || delivery.problem.is_some() {
+                all.push(delivery);
+            }
             continue;
         }
-        let mut delivery = Delivery {
-            id: channel.id,
-            kind: channel.kind.clone(),
-            sent: 0,
-            left: rows.len() + waiting,
-            problem: None,
-        };
         let batches = messages(&rows, dns).into_iter().take(MAX_MESSAGES);
         for (index, (text, held)) in batches.enumerate() {
             if index > 0 {
                 std::thread::sleep(PAUSE);
             }
-            let result = request(&channel, &text, &held).and_then(|r| deliver(web, &r));
+            let result = request(&channel, &text, names_data(&held)).and_then(|r| deliver(web, &r));
             if let Err(why) = result {
                 delivery.problem = Some(why);
                 break;
@@ -345,7 +409,7 @@ fn is_older(first_seen: &str, now: &str) -> bool {
 
 pub fn send_test(web: &dyn Web, channel: &Channel) -> Result<(), String> {
     let text = "subwatch: test message. Alerts for new names will arrive here.";
-    deliver(web, &request(channel, text, &[])?)
+    deliver(web, &request(channel, text, json!({}))?)
 }
 
 #[cfg(test)]
@@ -411,7 +475,7 @@ mod tests {
         assert!(validate(Kind::Ntfy, "t", "http://ntfy.sh").is_err());
         assert!(validate(Kind::Discord, "http://localhost/x", "").is_err());
         let edited = channel("webhook", "http://evil.example/", "");
-        assert!(request(&edited, "t", &[]).is_err());
+        assert!(request(&edited, "t", json!({})).is_err());
     }
 
     #[test]
@@ -421,7 +485,7 @@ mod tests {
             "https://discord.com/api/webhooks/1/SECRETTOKEN",
             "",
         );
-        let body = request(&c, "x.example.com", &[]).unwrap().body;
+        let body = request(&c, "x.example.com", json!({})).unwrap().body;
         assert!(
             body.contains(r#""parse":[]"#) && body.contains(r#""flags":4"#),
             "{body}"
@@ -470,6 +534,37 @@ mod tests {
         assert_eq!(out[0].problem, None);
         assert!(send(&web).is_empty());
         assert!(store.pending(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn takeover_warnings_go_first_and_once() {
+        let now = "2026-12-10T00:00:00Z";
+        let (_dir, mut store, id) = queued("new.example.com", now);
+        let domain = Domain::parse("example.com").unwrap();
+        let note = "POSSIBLE TAKEOVER: points to gone.example.net, which does not exist";
+        assert!(
+            store
+                .set_dangling(&domain, "new.example.com", Some("gone.example.net"), note)
+                .unwrap()
+        );
+        let web = Fake::default();
+        web.answer("https://hook.example/", 204, "");
+        web.answer("https://hook.example/", 204, "");
+        let out = send_pending(&mut store, &web, &BTreeMap::new(), false, now).unwrap();
+        assert_eq!((out[0].warnings, out[0].sent), (1, 1));
+        let posted = web.posted.lock().unwrap();
+        let first: Value = serde_json::from_str(&posted[0].1).unwrap();
+        assert_eq!(first["takeover"][0]["name"], "new.example.com");
+        assert!(
+            first["text"]
+                .as_str()
+                .unwrap()
+                .contains("POSSIBLE TAKEOVER")
+        );
+        let second: Value = serde_json::from_str(&posted[1].1).unwrap();
+        assert_eq!(second["new"][0]["name"], "new.example.com");
+        drop(posted);
+        assert!(store.pending_takeovers(id).unwrap().is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::check::{Outcome, State};
 use crate::notify::{self, Delivery};
 use crate::resolve::Dns;
 use crate::store::{Channel, DomainRow, NameRow};
+use crate::takeover::Finding;
 use anstyle::{AnsiColor, Style};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -45,8 +46,45 @@ fn name_line(out: &mut String, row: &NameRow, with_domain: bool, dns: Option<&Dn
     );
 }
 
+/// Takeover hints by domain.
+pub type Takeovers = BTreeMap<String, Vec<Finding>>;
+
+/// One hint: `!` for a dangling name, `?` for one worth a look.
+pub fn finding_line(out: &mut String, finding: &Finding) {
+    let (mark, color) = if finding.hint.is_dangling() {
+        ("!", AnsiColor::Red)
+    } else {
+        ("?", AnsiColor::Yellow)
+    };
+    let color = style(color);
+    let dim = Style::new().dimmed();
+    let news = if finding.news { "  (new)" } else { "" };
+    let _ = writeln!(
+        out,
+        "  {color}{mark}{color:#} {}  {}{dim}{news}{dim:#}",
+        clean(&finding.name),
+        clean(&finding.hint.text())
+    );
+}
+
+pub fn finding_json(finding: &Finding) -> Value {
+    json!({
+        "name": finding.name,
+        "dangling": finding.hint.is_dangling(),
+        "target": finding.hint.target(),
+        "chain": finding.hint.chain(),
+        "service": finding.hint.service(),
+        "warning": finding.hint.text(),
+        "new": finding.news,
+    })
+}
+
 /// The result of `run`: news first, then the quiet ones, then problems.
-pub fn run_text(outcomes: &[Outcome], dns: &BTreeMap<String, Dns>) -> String {
+pub fn run_text(
+    outcomes: &[Outcome],
+    dns: &BTreeMap<String, Dns>,
+    takeovers: &Takeovers,
+) -> String {
     let mut out = String::new();
     let mut order: Vec<&Outcome> = outcomes.iter().collect();
     order.sort_by_key(|o| {
@@ -87,6 +125,13 @@ pub fn run_text(outcomes: &[Outcome], dns: &BTreeMap<String, Dns>) -> String {
                 let _ = writeln!(out, "{bold}{domain}{bold:#}  nothing new");
             }
         }
+        // Every dangling name, and other hints only for names new this run.
+        for finding in takeovers.get(domain).into_iter().flatten() {
+            let is_new = outcome.new.iter().any(|row| row.name == finding.name);
+            if finding.hint.is_dangling() || is_new {
+                finding_line(&mut out, finding);
+            }
+        }
         if outcome.state == State::Partly {
             let yellow = style(AnsiColor::Yellow);
             let _ = writeln!(
@@ -119,6 +164,7 @@ fn name_json(row: &NameRow) -> Value {
 pub fn run_json(
     outcomes: &[Outcome],
     dns: &BTreeMap<String, Dns>,
+    takeovers: &Takeovers,
     deliveries: &[Delivery],
     now: &str,
 ) -> String {
@@ -141,6 +187,8 @@ pub fn run_json(
                     }
                     value
                 }).collect::<Vec<_>>(),
+                "takeover": takeovers.get(o.domain.as_str()).into_iter().flatten()
+                    .map(finding_json).collect::<Vec<_>>(),
                 "answered": o.answered.iter().map(|s| s.id()).collect::<Vec<_>>(),
                 "problems": o.failures.iter()
                     .map(|(s, why)| json!({ "source": s.id(), "problem": why }))
@@ -151,7 +199,7 @@ pub fn run_json(
     let sent: Vec<Value> = deliveries
         .iter()
         .map(|d| {
-            json!({ "id": d.id, "kind": d.kind, "sent": d.sent,
+            json!({ "id": d.id, "kind": d.kind, "sent": d.sent, "warnings": d.warnings,
                     "left": d.left, "problem": d.problem })
         })
         .collect();
@@ -228,6 +276,18 @@ fn dns_json(dns: &Dns) -> Value {
 pub fn deliveries_text(deliveries: &[Delivery]) -> String {
     let mut out = String::new();
     for d in deliveries {
+        if d.warnings > 0 {
+            let noun = if d.warnings == 1 {
+                "warning"
+            } else {
+                "warnings"
+            };
+            let _ = writeln!(
+                out,
+                "Sent {} takeover {noun} to {} #{}.",
+                d.warnings, d.kind, d.id
+            );
+        }
         if d.sent > 0 {
             let noun = if d.sent == 1 { "name" } else { "names" };
             let _ = writeln!(out, "Sent {} {noun} to {} #{}.", d.sent, d.kind, d.id);

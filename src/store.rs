@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS names (
     wildcard INTEGER NOT NULL,
     first_seen TEXT NOT NULL,
     source TEXT NOT NULL,
+    dangling TEXT,
     PRIMARY KEY (domain, name)
 );
 CREATE TABLE IF NOT EXISTS channels (
@@ -39,8 +40,19 @@ CREATE TABLE IF NOT EXISTS pending (
     PRIMARY KEY (channel, domain, name),
     FOREIGN KEY (domain, name) REFERENCES names(domain, name) ON DELETE CASCADE
 );
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS takeover_pending (
+    channel INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL,
+    name TEXT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY (channel, domain, name),
+    FOREIGN KEY (domain, name) REFERENCES names(domain, name) ON DELETE CASCADE
+);
 ";
+const VERSION: i64 = 2;
+
+/// A takeover warning waiting to be sent: domain, name and the warning.
+pub type Warning = (String, String, String);
 
 pub struct Store {
     db: Connection,
@@ -101,10 +113,36 @@ impl Store {
         private_file(path).map_err(|e| format!("could not create {}: {e}", path.display()))?;
         let db = Connection::open(path)
             .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        let not_ours =
+            |e: rusqlite::Error| format!("{} is not a subwatch file: {e}", path.display());
         db.busy_timeout(std::time::Duration::from_secs(10))
             .and_then(|()| db.execute_batch("PRAGMA foreign_keys = ON;"))
-            .and_then(|()| db.execute_batch(SCHEMA))
-            .map_err(|e| format!("{} is not a subwatch file: {e}", path.display()))?;
+            .map_err(not_ours)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(not_ours)?;
+        if version > VERSION {
+            return Err(format!(
+                "{} was written by a newer subwatch; update this one",
+                path.display()
+            ));
+        }
+        db.execute_batch(SCHEMA).map_err(not_ours)?;
+        // 0.1 files: names gain the dangling column. Asked of the table, not
+        // the version, since 0.1 sets the version back to 1 when it opens a file.
+        let has_column: bool = db
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('names') WHERE name = 'dangling'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(not_ours)?;
+        if !has_column {
+            db.execute_batch("ALTER TABLE names ADD COLUMN dangling TEXT;")
+                .map_err(not_ours)?;
+        }
+        db.execute_batch(&format!("PRAGMA user_version = {VERSION};"))
+            .map_err(not_ours)?;
         Ok(Self {
             db,
             path: path.to_path_buf(),
@@ -342,6 +380,88 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
+    /// Every name of a domain that DNS can be asked about (no wildcards).
+    pub fn names_of(&self, domain: &Domain) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .db
+            .prepare("SELECT name FROM names WHERE domain = ?1 AND wildcard = 0 ORDER BY name")
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([domain.as_str()], |row| row.get(0))
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    /// Records whether a name is dangling now. When it becomes dangling, or
+    /// dangles towards a different target than before, `note` is queued for
+    /// every channel and true is returned.
+    pub fn set_dangling(
+        &mut self,
+        domain: &Domain,
+        name: &str,
+        target: Option<&str>,
+        note: &str,
+    ) -> Result<bool, String> {
+        let tx = self.db.transaction().map_err(sql)?;
+        let before: Option<Option<String>> = tx
+            .query_row(
+                "SELECT dangling FROM names WHERE domain = ?1 AND name = ?2",
+                params![domain.as_str(), name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        if before.as_deref() == target {
+            return Ok(false);
+        }
+        let news = target.is_some() && before.as_deref() != target;
+        tx.execute(
+            "UPDATE names SET dangling = ?3 WHERE domain = ?1 AND name = ?2",
+            params![domain.as_str(), name, target],
+        )
+        .map_err(sql)?;
+        if news {
+            tx.execute(
+                "INSERT OR REPLACE INTO takeover_pending (channel, domain, name, note)
+                 SELECT id, ?1, ?2, ?3 FROM channels",
+                params![domain.as_str(), name, note],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;
+        Ok(news)
+    }
+
+    /// Takeover warnings this channel has not had: (domain, name, note).
+    pub fn pending_takeovers(&self, channel: i64) -> Result<Vec<Warning>, String> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT domain, name, note FROM takeover_pending
+                 WHERE channel = ?1 ORDER BY domain, name",
+            )
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([channel], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    pub fn mark_takeovers_sent(&mut self, channel: i64, rows: &[Warning]) -> Result<(), String> {
+        let tx = self.db.transaction().map_err(sql)?;
+        for (domain, name, _) in rows {
+            tx.execute(
+                "DELETE FROM takeover_pending WHERE channel = ?1 AND domain = ?2 AND name = ?3",
+                params![channel, domain, name],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
     pub fn first_seen_of(&self, domain: &Domain, name: &str) -> Result<Option<String>, String> {
         self.db
             .query_row(
@@ -470,6 +590,95 @@ mod tests {
         assert!(store.remove_domain(&d).unwrap());
         assert!(store.pending(discord).unwrap().is_empty());
         assert!(store.seen(None, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_is_reported_dangling_once_per_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("s.db")).unwrap();
+        let d = Domain::parse("example.com").unwrap();
+        store.add_domain(&d, "t").unwrap();
+        let id = store.add_channel("webhook", "https://x", "").unwrap();
+        store
+            .record(&d, &[found("a.example.com")], "t", true)
+            .unwrap();
+        assert_eq!(store.names_of(&d).unwrap(), ["a.example.com"]);
+        assert!(
+            store
+                .set_dangling(&d, "a.example.com", Some("x.net"), "n1")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_dangling(&d, "a.example.com", Some("x.net"), "n1")
+                .unwrap()
+        );
+        let waiting = store.pending_takeovers(id).unwrap();
+        assert_eq!(waiting.len(), 1);
+        store.mark_takeovers_sent(id, &waiting).unwrap();
+        assert!(store.pending_takeovers(id).unwrap().is_empty());
+        // Fixed, then dangling again: news again.
+        assert!(!store.set_dangling(&d, "a.example.com", None, "").unwrap());
+        assert!(
+            store
+                .set_dangling(&d, "a.example.com", Some("x.net"), "n2")
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_dangling(&d, "a.example.com", Some("y.net"), "n3")
+                .unwrap()
+        );
+        assert_eq!(store.pending_takeovers(id).unwrap()[0].2, "n3");
+        assert!(
+            !store
+                .set_dangling(&d, "nope.example.com", Some("x"), "")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn files_from_0_1_are_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE domains (name TEXT PRIMARY KEY, added TEXT NOT NULL, baseline TEXT,
+                 last_check TEXT, last_problem TEXT, cursor TEXT);
+             CREATE TABLE names (domain TEXT NOT NULL, name TEXT NOT NULL, wildcard INTEGER NOT NULL,
+                 first_seen TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (domain, name));
+             INSERT INTO domains (name, added) VALUES ('example.com', 't');
+             INSERT INTO names VALUES ('example.com', 'a.example.com', 0, 't', 'crt.sh');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(old);
+        let mut store = Store::open(&path).unwrap();
+        let d = Domain::parse("example.com").unwrap();
+        assert!(
+            store
+                .set_dangling(&d, "a.example.com", Some("x.net"), "n")
+                .unwrap()
+        );
+        drop(store);
+        assert!(
+            Store::open(&path).is_ok(),
+            "opening twice must not upgrade twice"
+        );
+        // As 0.1 leaves a file it opened.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 1;")
+            .unwrap();
+        assert!(
+            Store::open(&path).is_ok(),
+            "a file 0.1 opened again still works"
+        );
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 99;")
+            .unwrap();
+        assert!(Store::open(&path).err().unwrap().contains("newer subwatch"));
     }
 
     #[test]

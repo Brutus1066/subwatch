@@ -12,6 +12,7 @@ use subwatch::report;
 use subwatch::resolve::{self, Dns};
 use subwatch::source::crtsh;
 use subwatch::store::{DomainRow, NameRow, Store};
+use subwatch::takeover::{self, SystemDns};
 
 /// Get told once when a new subdomain of a domain you watch appears in
 /// Certificate Transparency logs.
@@ -24,6 +25,8 @@ use subwatch::store::{DomainRow, NameRow, Store};
   subwatch run
   subwatch watch --every 6h
   subwatch seen --since 7d
+  subwatch run --takeover
+  subwatch takeover example.com
   subwatch scan example.com"
 )]
 struct Cli {
@@ -79,6 +82,14 @@ enum Command {
         /// Such as 7d, 24h, or a day like 2026-12-01
         #[arg(long, default_value = "7d")]
         since: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Takeover hints for every name of the watched domains, from DNS only
+    Takeover {
+        /// Only this domain
+        #[arg(value_parser = Domain::parse)]
+        domain: Option<Domain>,
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +150,10 @@ struct RunOptions {
     /// Alert only for names with a DNS record; others wait up to 14 days
     #[arg(long)]
     only_live: bool,
+    /// Follow every name's CNAME chain and warn once when one starts to
+    /// point to something that does not exist (a possible takeover)
+    #[arg(long)]
+    takeover: bool,
     #[command(flatten)]
     sources: Sources,
 }
@@ -209,7 +224,11 @@ fn run(cli: Cli) -> Result<String, String> {
                     plural(rows.len(), "domain")
                 ));
                 let outcomes = check_rows(&mut store, &rows, &sources.settings())?;
-                out.push_str(&report::run_text(&outcomes, &BTreeMap::new()));
+                out.push_str(&report::run_text(
+                    &outcomes,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                ));
                 if outcomes.iter().any(|o| o.state != State::Checked) {
                     out.push_str(
                         "The first look is not finished; the next run tries again, \
@@ -272,6 +291,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 report::names_text(&rows, domain.is_none())
             })
         }
+        Command::Takeover { domain, json } => takeover_command(&open()?, domain.as_ref(), json),
         Command::Scan {
             domain,
             current,
@@ -301,13 +321,99 @@ fn run_once(store: &mut Store, options: &RunOptions, json: bool) -> Result<Strin
         let names: Vec<String> = names.into_iter().collect();
         dns = resolve::resolve(&names, resolve::system);
     }
+    let mut takeovers = report::Takeovers::new();
+    if options.takeover {
+        match SystemDns::new() {
+            Ok(dns) => {
+                for outcome in outcomes.iter().filter(|o| o.state != State::NotChecked) {
+                    let found = takeover::survey(store, &dns, &outcome.domain)?;
+                    takeovers.insert(outcome.domain.to_string(), found);
+                }
+            }
+            Err(why) => progress(&format!("takeover check skipped: {why}")),
+        }
+    }
     let web = Https::new(Duration::from_secs(30), true);
     let sent = notify::send_pending(store, &web, &dns, options.only_live, &now())?;
     Ok(if json {
-        report::run_json(&outcomes, &dns, &sent, &now())
+        report::run_json(&outcomes, &dns, &takeovers, &sent, &now())
     } else {
-        report::run_text(&outcomes, &dns) + &report::deliveries_text(&sent)
+        report::run_text(&outcomes, &dns, &takeovers) + &report::deliveries_text(&sent)
     })
+}
+
+/// Shows every hint now, without remembering anything or alerting.
+fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<String, String> {
+    let domains: Vec<Domain> = store
+        .domains()?
+        .into_iter()
+        .map(|row| row.domain)
+        .filter(|d| only.is_none_or(|o| o == d))
+        .collect();
+    if let Some(only) = only.filter(|_| domains.is_empty()) {
+        return Err(format!("{only} is not watched; add it first"));
+    }
+    let dns = SystemDns::new()?;
+    let mut all = report::Takeovers::new();
+    for domain in &domains {
+        let names = store.names_of(domain)?;
+        progress(&format!(
+            "Following the DNS of {} under {domain}...",
+            plural(names.len(), "name")
+        ));
+        let checked = takeover::check(&dns, domain, &names);
+        if !checked.unsure.is_empty() {
+            progress(&format!(
+                "{}: DNS did not answer for {}",
+                domain,
+                plural(checked.unsure.len(), "name")
+            ));
+        }
+        let found = checked
+            .hints
+            .into_iter()
+            .map(|(name, hint)| takeover::Finding {
+                name,
+                hint,
+                news: false,
+            })
+            .collect();
+        all.insert(domain.to_string(), found);
+    }
+    if json {
+        let value: serde_json::Map<String, serde_json::Value> = all
+            .iter()
+            .map(|(domain, found)| {
+                let list = found.iter().map(report::finding_json).collect();
+                (domain.clone(), serde_json::Value::Array(list))
+            })
+            .collect();
+        return Ok(format!("{:#}\n", serde_json::Value::Object(value)));
+    }
+    let mut out = String::new();
+    for (domain, found) in &all {
+        let dangling = found.iter().filter(|f| f.hint.is_dangling()).count();
+        let text = match (found.len(), dangling) {
+            (0, _) => "no takeover hints".to_string(),
+            (_, 0) => format!("{} to check", plural(found.len(), "name")),
+            (_, n) => format!(
+                "{} POSSIBLE TAKEOVER, {} in all",
+                plural(n, "name"),
+                found.len()
+            ),
+        };
+        out.push_str(&format!("{domain}  {text}\n"));
+        let mut found = found.clone();
+        // Dangling names first.
+        found.sort_by_key(|f| (!f.hint.is_dangling(), f.name.clone()));
+        for finding in &found {
+            report::finding_line(&mut out, finding);
+        }
+    }
+    if domains.is_empty() {
+        out.push_str("No domains are watched. Add one: subwatch add example.com\n");
+    }
+    Ok(out)
 }
 
 fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
