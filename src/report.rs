@@ -329,14 +329,7 @@ fn short_time(time: &str) -> String {
 /// Text from outside must not move the cursor, change colours or reverse
 /// the text around it.
 pub fn clean(text: &str) -> String {
-    let is_hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{061c}' | '\u{feff}')
-    };
-    text.chars()
-        .map(|c| if is_hidden(c) { ' ' } else { c })
-        .collect()
+    kindware_core::text::plain(text)
 }
 
 #[cfg(test)]

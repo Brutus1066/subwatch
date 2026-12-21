@@ -235,14 +235,18 @@ pub struct Finding {
     pub news: bool,
 }
 
+/// What a survey of one domain found.
+#[derive(Debug, Default)]
+pub struct Survey {
+    pub found: Vec<Finding>,
+    /// Names whose chain DNS could not follow, so they were not judged.
+    pub unsure: usize,
+}
+
 /// Checks every name of `domain`, remembers which dangle and queues an alert
 /// for each that started to. A chain DNS could not follow changes nothing,
 /// so a flaky resolver cannot make the same warning arrive twice.
-pub fn survey(
-    store: &mut Store,
-    lookup: &dyn Lookup,
-    domain: &Domain,
-) -> Result<Vec<Finding>, String> {
+pub fn survey(store: &mut Store, lookup: &dyn Lookup, domain: &Domain) -> Result<Survey, String> {
     let names = store.names_of(domain)?;
     let checked = check(lookup, domain, &names);
     let mut found = Vec::new();
@@ -263,7 +267,10 @@ pub fn survey(
             });
         }
     }
-    Ok(found)
+    Ok(Survey {
+        found,
+        unsure: checked.unsure.len(),
+    })
 }
 
 /// The system's DNS servers, through hickory, with a fixed time limit.
@@ -468,11 +475,15 @@ mod tests {
             ("gone.example.net", Answer::Missing),
         ]));
         let first = survey(&mut store, &dangling, &domain).unwrap();
-        assert!(first[0].news && first[0].hint.is_dangling());
-        // DNS does not answer: the warning is not repeated later.
+        assert!(first.found[0].news && first.found[0].hint.is_dangling());
+        assert_eq!(first.unsure, 0);
+        // DNS does not answer: the warning is not repeated later, and the
+        // survey says it could not judge the name.
         let silent = Fake(BTreeMap::new());
-        assert!(survey(&mut store, &silent, &domain).unwrap().is_empty());
-        assert!(!survey(&mut store, &dangling, &domain).unwrap()[0].news);
+        let quiet = survey(&mut store, &silent, &domain).unwrap();
+        assert!(quiet.found.is_empty());
+        assert_eq!(quiet.unsure, 1);
+        assert!(!survey(&mut store, &dangling, &domain).unwrap().found[0].news);
         assert_eq!(store.pending_takeovers(id).unwrap().len(), 1);
     }
 
@@ -484,13 +495,14 @@ mod tests {
         let names = [
             "www.github.com",
             "github.com",
-            "no-such-name-sw.example.com",
+            // `.invalid` never exists (RFC 6761); example.com answers any name.
+            "no-such-name-sw.invalid",
         ];
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let found = dns.cnames(&names);
         assert_eq!(found["www.github.com"], Answer::Alias("github.com".into()));
         assert_eq!(found["github.com"], Answer::Exists);
-        assert_eq!(found["no-such-name-sw.example.com"], Answer::Missing);
+        assert_eq!(found["no-such-name-sw.invalid"], Answer::Missing);
     }
 
     #[test]

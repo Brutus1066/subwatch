@@ -97,13 +97,26 @@ example.com  nothing new
 
 It only asks DNS, through your system's resolver. It never visits the hosts. A lookup that fails changes nothing, so a bad resolver cannot repeat a warning or hide one that stands. The list of services comes from [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz).
 
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | nothing new |
+| 3 | new names |
+| 1 | a possible takeover: a name points to something that does not exist (`run --takeover`, `takeover`) |
+| 2 | a domain could not be checked (or only in part), DNS did not answer for some names, an alert was not delivered, or subwatch could not run |
+
+A possible takeover wins over everything else, and is `1` on every run until it is fixed, while the alert about it is sent once. Then `2`, because news from an incomplete check may not be all the news. `scan` exits with `0`, or `2` when no source answered in full; a source that failed is always written to standard error, also when the output goes to a file. These are the codes every Kindware tool uses.
+
 ## Scheduling
 
 With cron, every six hours:
 
 ```cron
-0 */6 * * * $HOME/.local/bin/subwatch run
+0 */6 * * * $HOME/.local/bin/subwatch run --takeover
 ```
+
+Cron mails you what a job prints. A monitoring system or a script can go by the exit code instead.
 
 On Windows, use Task Scheduler with `subwatch.exe run`, or keep `subwatch watch` open.
 
@@ -113,7 +126,7 @@ On Windows, use Task Scheduler with `subwatch.exe run`, or keep `subwatch watch`
 |---|---|
 | [crt.sh](https://crt.sh) | Full history. Often slow or busy. |
 | crt.sh's public database | Used when the website fails. It has no TLS, so the data (public) is not encrypted in transit. Turn it off with `--no-database`. |
-| [Cert Spotter](https://sslmate.com/certspotter/) | Fast, unexpired certificates only. Asked when crt.sh fails, or always with a free key in `SUBWATCH_CERTSPOTTER_KEY` or with `--certspotter`. |
+| [Cert Spotter](https://sslmate.com/certspotter/) | Fast, unexpired certificates only. Asked on the first look, when crt.sh fails or answers with nothing (crt.sh can lag behind the logs), or always with a free key in `SUBWATCH_CERTSPOTTER_KEY` or with `--certspotter`. |
 
 If no source can answer for a domain it is reported **NOT CHECKED**, never as "nothing new".
 

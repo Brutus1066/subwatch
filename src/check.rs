@@ -57,7 +57,21 @@ impl Fetcher<'_> {
             }
         }
         let key = self.settings.certspotter_key.as_deref();
-        let wanted = key.is_some() || self.settings.certspotter_always || fetched.crtsh.is_none();
+        // crt.sh can lag behind the logs: on 2026-12-21 its website and its
+        // database both answered no names for lazyfrog.io, whose certificates
+        // were three days old. So Cert Spotter is asked as well on the first
+        // look, which everything later is compared with, and whenever crt.sh
+        // answered in part, through its database, or with nothing.
+        let doubtful = fetched.crtsh.as_ref().is_some_and(|(source, b)| {
+            !b.complete
+                || *source == Source::CrtShDatabase
+                || (b.names.is_empty() && b.old.is_empty())
+        });
+        let wanted = key.is_some()
+            || self.settings.certspotter_always
+            || history
+            || fetched.crtsh.is_none()
+            || doubtful;
         if wanted {
             let since = row.baseline.as_deref().and_then(days_before_slack);
             let cursor = row.cursor.as_deref();
@@ -149,6 +163,9 @@ pub fn apply(
         found.extend(batch.names.iter().cloned());
         answered.push(*source);
         complete |= batch.complete;
+        if let Some(problem) = &batch.problem {
+            failures.push((*source, problem.clone()));
+        }
     }
     let mut cursor = None;
     if let Some(batch) = &fetched.certspotter {
@@ -247,17 +264,53 @@ mod tests {
         let web = Fake::default();
         let settings = Settings::default();
         web.answer(CRT, 200, &crt(&["a.example.com", "b.example.com"]));
+        // The first look also asks Cert Spotter, which knows one name more.
+        web.answer(
+            CS,
+            200,
+            r#"[{"id":"1","not_before":"2026-12-09T00:00:00Z","dns_names":["late.example.com"]}]"#,
+        );
+        web.answer(CS, 200, "[]");
         let first = run(&mut store, &web, &no_database, &settings);
         assert_eq!(first.state, State::Checked);
+        assert_eq!(first.answered, [Source::CrtSh, Source::CertSpotter]);
         assert!(first.first_look && first.new.is_empty());
         assert!(web.asked.lock().unwrap()[0].contains("deduplicate=Y"));
         assert!(!web.asked.lock().unwrap()[0].contains("exclude=expired"));
 
-        web.answer(CRT, 200, &crt(&["a.example.com", "c.example.com"]));
+        // Later, a crt.sh answer with names is enough.
+        let asked = web.asked.lock().unwrap().len();
+        web.answer(
+            CRT,
+            200,
+            &crt(&["a.example.com", "c.example.com", "late.example.com"]),
+        );
         let second = run(&mut store, &web, &no_database, &settings);
         assert!(!second.first_look);
         assert_eq!(names(&second), ["c.example.com"]);
-        assert!(web.asked.lock().unwrap()[1].contains("exclude=expired"));
+        let asked_now = web.asked.lock().unwrap()[asked..].to_vec();
+        assert_eq!(asked_now.len(), 1, "{asked_now:?}");
+        assert!(asked_now[0].contains("exclude=expired"));
+    }
+
+    #[test]
+    fn an_empty_crtsh_answer_is_checked_with_cert_spotter() {
+        let (_dir, mut store, _) = setup();
+        let web = Fake::default();
+        let settings = Settings::default();
+        web.answer(CRT, 200, &crt(&["a.example.com"]));
+        web.answer(CS, 200, "[]");
+        run(&mut store, &web, &no_database, &settings);
+        web.answer(CRT, 200, "[]");
+        web.answer(
+            CS,
+            200,
+            r#"[{"id":"2","not_before":"2099-01-01T00:00:00Z","dns_names":["fresh.example.com"]}]"#,
+        );
+        web.answer(CS, 200, "[]");
+        let outcome = run(&mut store, &web, &no_database, &settings);
+        assert_eq!(outcome.answered, [Source::CrtSh, Source::CertSpotter]);
+        assert_eq!(names(&outcome), ["fresh.example.com"]);
     }
 
     #[test]
@@ -300,12 +353,26 @@ mod tests {
         for _ in 0..3 {
             web.answer(CRT, 404, "");
         }
+        // The database can lag behind the logs, so Cert Spotter is asked too.
+        web.answer(
+            CS,
+            200,
+            r#"[{"id":"3","not_before":"2026-12-09T00:00:00Z","dns_names":["late.example.com"]}]"#,
+        );
+        web.answer(CS, 200, "[]");
         let outcome = run(&mut store, &web, &database, &settings);
         assert_eq!(outcome.state, State::Checked);
         assert_eq!(
             outcome.answered,
-            [Source::CrtShDatabase],
-            "no key, so no Cert Spotter"
+            [Source::CrtShDatabase, Source::CertSpotter]
+        );
+        assert!(outcome.first_look);
+        assert!(
+            store
+                .first_seen_of(&outcome.domain, "late.example.com")
+                .unwrap()
+                .is_some(),
+            "a name only Cert Spotter knew is part of the first look"
         );
         let row = store.domains().unwrap().remove(0);
         assert!(

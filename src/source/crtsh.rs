@@ -8,6 +8,9 @@ use crate::name::Domain;
 use serde_json::Value;
 use std::time::Duration;
 
+/// Rows the database search returns at most.
+const LIMIT: usize = 500_000;
+
 /// Measured on 2026-12-10: 40 s for a small domain, and a 502 at once for
 /// another that worked a minute later.
 const WAITS: [Duration; 2] = if cfg!(test) {
@@ -72,18 +75,28 @@ pub fn database(domain: &Domain, history: bool) -> Result<Batch, String> {
     let messages = client
         .simple_query(&query(domain, history))
         .map_err(|e| format!("the crt.sh database refused the search ({})", short(&e)))?;
-    let mut batch = Batch {
-        complete: true,
-        ..Batch::default()
-    };
+    let mut batch = Batch::default();
+    let mut rows = 0;
     for message in messages {
         if let postgres::SimpleQueryMessage::Row(row) = message
             && let Some(text) = row.get(0)
         {
+            rows += 1;
             batch.add(text, domain);
         }
     }
+    finish(&mut batch, rows);
     Ok(batch)
+}
+
+/// A search that hit its limit may have left names out.
+fn finish(batch: &mut Batch, rows: usize) {
+    batch.complete = rows < LIMIT;
+    if !batch.complete {
+        batch.problem = Some(format!(
+            "the crt.sh database stopped at {LIMIT} names; some may be missing"
+        ));
+    }
 }
 
 /// Only letters, digits, dots and hyphens can be in a `Domain`, so it is safe
@@ -104,7 +117,7 @@ fn query(domain: &Domain, history: bool) -> String {
         "SELECT DISTINCT cai.NAME_VALUE FROM certificate_and_identities cai \
          WHERE plainto_tsquery('certwatch', '{d}') @@ identities(cai.CERTIFICATE) \
          AND cai.NAME_VALUE ILIKE '%.{d}' \
-         AND cai.NAME_TYPE IN ('2.5.4.3', 'san:dNSName'){current} LIMIT 500000"
+         AND cai.NAME_TYPE IN ('2.5.4.3', 'san:dNSName'){current} LIMIT {LIMIT}"
     )
 }
 
@@ -167,6 +180,17 @@ mod tests {
         assert!(website(&web, &domain(), true).is_err());
         web.answer("https://crt.sh/", 404, "");
         assert!(website(&web, &domain(), true).is_err());
+    }
+
+    #[test]
+    fn a_database_search_at_its_limit_is_not_complete() {
+        let mut batch = Batch::default();
+        finish(&mut batch, LIMIT - 1);
+        assert!(batch.complete && batch.problem.is_none());
+        finish(&mut batch, LIMIT);
+        assert!(!batch.complete);
+        assert!(batch.problem.unwrap().contains("500000"));
+        assert!(query(&domain(), true).ends_with("LIMIT 500000"));
     }
 
     #[test]

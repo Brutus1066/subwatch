@@ -81,15 +81,9 @@ pub struct NameRow {
     pub source: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Channel {
-    pub id: i64,
-    pub kind: String,
-    /// A webhook address or token: secret, never printed in full.
-    pub target: String,
-    /// Such as a Telegram chat id or an ntfy topic.
-    pub extra: String,
-}
+/// Where alerts go: a webhook address or token (secret, never printed in
+/// full), and such as a Telegram chat id or an ntfy server.
+pub use kindware_core::alert::Channel;
 
 /// Held for as long as a run lasts, so that two cannot overlap.
 pub struct RunLock(#[allow(dead_code)] File);

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 - 2026-12-21
+
+- Exit codes follow the Kindware contract: `0` nothing new, `3` new names, `1` a possible
+  takeover, `2` a domain or a DNS chain could not be checked or an alert was not delivered.
+  0.2 exited `0` in all these cases, so a cron job could not tell a takeover from a quiet day.
+- The first look asks Cert Spotter as well as crt.sh, and so does any later check where
+  crt.sh answered with no names, only in part, or only through its database. crt.sh can lag
+  behind the logs: it answered no names for a domain whose certificates were three days old,
+  and 0.2 took that for a complete first look, so those names would later have been
+  reported as new.
+- crt.sh's database search stops at 500,000 names; a search that reaches that is now
+  reported as partial, and Cert Spotter is asked as well, instead of counting as complete.
+- `run --takeover` says when DNS did not answer for some names, and exits `2`; 0.2 left
+  them out without a word, so an unfinished takeover check looked complete.
+- Problems are written to standard error even when the output is not a terminal (`scan`,
+  `takeover`, and a takeover check that could not start).
+- An answer larger than 64 MB is an error that says so.
+- Alerts are built by the code all Kindware tools share (`kindware-core`). Takeover warnings
+  are now grouped by domain in chat messages; webhook bodies are unchanged.
+
 ## 0.2.0 - 2026-12-10
 
 - Takeover hints. `run --takeover` follows the CNAME chain of every name and

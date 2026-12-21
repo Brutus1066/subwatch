@@ -59,9 +59,15 @@ fn reply(response: ureq::http::Response<ureq::Body>) -> Result<Reply, String> {
     response
         .into_body()
         .into_reader()
-        .take(MAX_BODY)
+        .take(MAX_BODY + 1)
         .read_to_end(&mut body)
         .map_err(|e| format!("the answer was cut off: {e}"))?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(format!(
+            "the answer is larger than {} MB; not read",
+            MAX_BODY / 1024 / 1024
+        ));
+    }
     Ok(Reply {
         status,
         body,
@@ -86,6 +92,21 @@ impl Web for Https {
             .send(body)
             .map_err(connection_error)?;
         reply(response)
+    }
+}
+
+impl kindware_core::alert::Post for Https {
+    fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &str,
+    ) -> Result<kindware_core::alert::Reply, String> {
+        let reply = Web::post(self, url, content_type, body)?;
+        Ok(kindware_core::alert::Reply {
+            status: reply.status,
+            retry_after: reply.retry_after,
+        })
     }
 }
 
@@ -171,6 +192,21 @@ pub mod fake {
                 Some(index) => answers.remove(index).1,
                 None => Err(format!("no answer for {url}")),
             }
+        }
+    }
+
+    impl kindware_core::alert::Post for Fake {
+        fn post(
+            &self,
+            url: &str,
+            content_type: &str,
+            body: &str,
+        ) -> Result<kindware_core::alert::Reply, String> {
+            let reply = Web::post(self, url, content_type, body)?;
+            Ok(kindware_core::alert::Reply {
+                status: reply.status,
+                retry_after: reply.retry_after,
+            })
         }
     }
 

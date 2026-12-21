@@ -979,6 +979,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindware-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a0f181ce44a012f48cedcefc4a701215f7550b4fcad374fe91c4413c7afd896"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1637,7 +1648,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "subwatch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1645,6 +1656,7 @@ dependencies = [
  "directories",
  "hickory-resolver",
  "jiff",
+ "kindware-core",
  "postgres",
  "rusqlite",
  "serde_json",

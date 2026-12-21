@@ -1,10 +1,11 @@
 use clap::{Args, Parser, Subcommand};
+use kindware_core::{alert, exit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use subwatch::check::{self, Fetcher, Settings, State};
+use subwatch::check::{self, Fetcher, Outcome, Settings, State};
 use subwatch::http::Https;
 use subwatch::name::Domain;
 use subwatch::notify::{self, Kind};
@@ -27,7 +28,11 @@ use subwatch::takeover::{self, SystemDns};
   subwatch seen --since 7d
   subwatch run --takeover
   subwatch takeover example.com
-  subwatch scan example.com"
+  subwatch scan example.com
+
+Exit codes: 0 nothing new, 3 new names, 1 a possible takeover (a name that
+points to something that does not exist), 2 a domain could not be checked or
+an alert was not delivered."
 )]
 struct Cli {
     /// The file subwatch keeps everything in [env: SUBWATCH_DB]
@@ -182,19 +187,23 @@ impl Sources {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(text) => {
+        Ok((text, code)) => {
             let mut out = anstream::stdout().lock();
             let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
-            ExitCode::SUCCESS
+            code
         }
         Err(text) => {
             let _ = writeln!(anstream::stderr(), "error: {}", report::clean(&text));
-            ExitCode::from(2)
+            exit::could_not_run()
         }
     }
 }
 
-fn run(cli: Cli) -> Result<String, String> {
+fn done(text: String) -> Result<(String, ExitCode), String> {
+    Ok((text, ExitCode::SUCCESS))
+}
+
+fn run(cli: Cli) -> Result<(String, ExitCode), String> {
     let open = || {
         let path = match &cli.db {
             Some(path) => path.clone(),
@@ -229,14 +238,16 @@ fn run(cli: Cli) -> Result<String, String> {
                     &BTreeMap::new(),
                     &BTreeMap::new(),
                 ));
-                if outcomes.iter().any(|o| o.state != State::Checked) {
+                let unchecked = outcomes.iter().any(|o| o.state != State::Checked);
+                if unchecked {
                     out.push_str(
                         "The first look is not finished; the next run tries again, \
                          and nothing is news until it works.\n",
                     );
                 }
+                return Ok((out, exit::summary(false, unchecked, false)));
             }
-            Ok(out)
+            done(out)
         }
         Command::Remove { domains } => {
             let store = open()?;
@@ -251,11 +262,11 @@ fn run(cli: Cli) -> Result<String, String> {
                 };
                 out.push_str(&format!("{domain} {text}.\n"));
             }
-            Ok(out)
+            done(out)
         }
         Command::List { json } => {
             let rows = open()?.domains()?;
-            Ok(if json {
+            done(if json {
                 report::domains_json(&rows)
             } else {
                 report::domains_text(&rows)
@@ -270,7 +281,7 @@ fn run(cli: Cli) -> Result<String, String> {
             let round = open().and_then(|mut store| run_once(&mut store, &run, false));
             let mut out = anstream::stdout().lock();
             let _ = match round {
-                Ok(text) => write!(out, "--- {}\n{text}", now()),
+                Ok((text, _)) => write!(out, "--- {}\n{text}", now()),
                 Err(why) => writeln!(out, "--- {}\nerror: {}", now(), report::clean(&why)),
             };
             let _ = out.flush();
@@ -285,7 +296,7 @@ fn run(cli: Cli) -> Result<String, String> {
         } => {
             let since = since_time(&since)?;
             let rows = open()?.seen(domain.as_ref(), &since)?;
-            Ok(if json {
+            done(if json {
                 report::names_json(&rows)
             } else {
                 report::names_text(&rows, domain.is_none())
@@ -301,7 +312,11 @@ fn run(cli: Cli) -> Result<String, String> {
     }
 }
 
-fn run_once(store: &mut Store, options: &RunOptions, json: bool) -> Result<String, String> {
+fn run_once(
+    store: &mut Store,
+    options: &RunOptions,
+    json: bool,
+) -> Result<(String, ExitCode), String> {
     let _lock = store.lock()?;
     let rows = store.domains()?;
     if !rows.is_empty() {
@@ -322,28 +337,62 @@ fn run_once(store: &mut Store, options: &RunOptions, json: bool) -> Result<Strin
         dns = resolve::resolve(&names, resolve::system);
     }
     let mut takeovers = report::Takeovers::new();
+    let mut takeover_incomplete = false;
     if options.takeover {
         match SystemDns::new() {
             Ok(dns) => {
                 for outcome in outcomes.iter().filter(|o| o.state != State::NotChecked) {
-                    let found = takeover::survey(store, &dns, &outcome.domain)?;
-                    takeovers.insert(outcome.domain.to_string(), found);
+                    let survey = takeover::survey(store, &dns, &outcome.domain)?;
+                    if survey.unsure > 0 {
+                        takeover_incomplete = true;
+                        note(&format!(
+                            "{}: DNS did not answer for {}; their takeover check waits for the next run",
+                            outcome.domain,
+                            plural(survey.unsure, "name")
+                        ));
+                    }
+                    takeovers.insert(outcome.domain.to_string(), survey.found);
                 }
             }
-            Err(why) => progress(&format!("takeover check skipped: {why}")),
+            Err(why) => {
+                note(&format!("takeover check skipped: {why}"));
+                takeover_incomplete = true;
+            }
         }
     }
     let web = Https::new(Duration::from_secs(30), true);
     let sent = notify::send_pending(store, &web, &dns, options.only_live, &now())?;
-    Ok(if json {
+    let text = if json {
         report::run_json(&outcomes, &dns, &takeovers, &sent, &now())
     } else {
         report::run_text(&outcomes, &dns, &takeovers) + &report::deliveries_text(&sent)
-    })
+    };
+    let code = run_code(&outcomes, &takeovers, &sent, takeover_incomplete);
+    Ok((text, code))
+}
+
+/// The exit code of `run`. A name that dangles now is a finding on every run
+/// until it is fixed, though the alert about it is sent once.
+fn run_code(
+    outcomes: &[Outcome],
+    takeovers: &report::Takeovers,
+    sent: &[notify::Delivery],
+    takeover_incomplete: bool,
+) -> ExitCode {
+    let found = takeovers.values().flatten().any(|f| f.hint.is_dangling());
+    let unchecked = takeover_incomplete
+        || outcomes.iter().any(|o| o.state != State::Checked)
+        || sent.iter().any(|d| d.problem.is_some());
+    let changed = outcomes.iter().any(|o| !o.new.is_empty());
+    exit::summary(found, unchecked, changed)
 }
 
 /// Shows every hint now, without remembering anything or alerting.
-fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<String, String> {
+fn takeover_command(
+    store: &Store,
+    only: Option<&Domain>,
+    json: bool,
+) -> Result<(String, ExitCode), String> {
     let domains: Vec<Domain> = store
         .domains()?
         .into_iter()
@@ -355,6 +404,7 @@ fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<
     }
     let dns = SystemDns::new()?;
     let mut all = report::Takeovers::new();
+    let mut unsure = false;
     for domain in &domains {
         let names = store.names_of(domain)?;
         progress(&format!(
@@ -363,7 +413,8 @@ fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<
         ));
         let checked = takeover::check(&dns, domain, &names);
         if !checked.unsure.is_empty() {
-            progress(&format!(
+            unsure = true;
+            note(&format!(
                 "{}: DNS did not answer for {}",
                 domain,
                 plural(checked.unsure.len(), "name")
@@ -380,6 +431,8 @@ fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<
             .collect();
         all.insert(domain.to_string(), found);
     }
+    let found = all.values().flatten().any(|f| f.hint.is_dangling());
+    let code = exit::summary(found, unsure, false);
     if json {
         let value: serde_json::Map<String, serde_json::Value> = all
             .iter()
@@ -388,7 +441,7 @@ fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<
                 (domain.clone(), serde_json::Value::Array(list))
             })
             .collect();
-        return Ok(format!("{:#}\n", serde_json::Value::Object(value)));
+        return Ok((format!("{:#}\n", serde_json::Value::Object(value)), code));
     }
     let mut out = String::new();
     for (domain, found) in &all {
@@ -413,10 +466,10 @@ fn takeover_command(store: &Store, only: Option<&Domain>, json: bool) -> Result<
     if domains.is_empty() {
         out.push_str("No domains are watched. Add one: subwatch add example.com\n");
     }
-    Ok(out)
+    Ok((out, code))
 }
 
-fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
+fn notify_command(store: &Store, command: Notify) -> Result<(String, ExitCode), String> {
     match command {
         Notify::Add(add) => {
             let (kind, first, second) = match add {
@@ -428,13 +481,13 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
             };
             let (target, extra) = notify::validate(kind, &first, &second)?;
             let id = store.add_channel(kind.id(), &target, &extra)?;
-            Ok(format!(
+            done(format!(
                 "Added {} #{id}. Names found from now on are sent there. Try it: subwatch notify test\n",
                 kind.id()
             ))
         }
-        Notify::List => Ok(report::channels_text(&store.channels()?)),
-        Notify::Remove { id } => Ok(if store.remove_channel(id)? {
+        Notify::List => done(report::channels_text(&store.channels()?)),
+        Notify::Remove { id } => done(if store.remove_channel(id)? {
             format!("Removed #{id}.\n")
         } else {
             format!("There is no #{id}.\n")
@@ -442,7 +495,7 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
         Notify::Test => {
             let channels = store.channels()?;
             if channels.is_empty() {
-                return Ok(report::channels_text(&channels));
+                return done(report::channels_text(&channels));
             }
             let web = Https::new(Duration::from_secs(30), true);
             let mut out = String::new();
@@ -454,7 +507,7 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
                 }
             }
             if failed.is_empty() {
-                Ok(out)
+                done(out)
             } else {
                 Err(failed.join("; "))
             }
@@ -465,17 +518,7 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
 /// `-` reads the value from standard input, which keeps it out of the shell
 /// history.
 fn secret(value: String) -> Result<String, String> {
-    if value != "-" {
-        return Ok(value);
-    }
-    if std::io::stdin().is_terminal() {
-        eprint!("Paste it and press Enter: ");
-    }
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("could not read it: {e}"))?;
-    Ok(line.trim().to_string())
+    alert::secret(value)
 }
 
 fn every(text: &str) -> Result<Duration, String> {
@@ -503,7 +546,12 @@ fn check_rows(
         .collect()
 }
 
-fn scan(domain: &Domain, current: bool, settings: &Settings, json: bool) -> Result<String, String> {
+fn scan(
+    domain: &Domain,
+    current: bool,
+    settings: &Settings,
+    json: bool,
+) -> Result<(String, ExitCode), String> {
     let web = Https::new(Duration::from_secs(150), false);
     let fetcher = Fetcher {
         web: &web,
@@ -532,9 +580,24 @@ fn scan(domain: &Domain, current: bool, settings: &Settings, json: bool) -> Resu
         found.extend(all.map(|f| (f.clone(), "Cert Spotter")));
         answered.push("Cert Spotter");
     }
+    // Said even when the output goes to a file: the list may not be complete.
     for (source, why) in &fetched.failures {
-        progress(&format!("{}: {why}", source.id()));
+        note(&format!("{}: {why}", source.id()));
     }
+    let crtsh_problem = fetched
+        .crtsh
+        .as_ref()
+        .and_then(|(s, b)| Some((*s, b.problem.clone()?)));
+    let spotter_problem = fetched.certspotter.as_ref().and_then(|b| b.problem.clone());
+    for (source, why) in crtsh_problem
+        .into_iter()
+        .chain(spotter_problem.map(|p| (subwatch::source::Source::CertSpotter, p)))
+    {
+        note(&format!("{}: {why}", source.id()));
+    }
+    let complete = fetched.crtsh.as_ref().is_some_and(|(_, b)| b.complete)
+        || fetched.certspotter.as_ref().is_some_and(|b| b.complete);
+    let code = exit::summary(false, !complete, false);
     if answered.is_empty() {
         return Err(format!(
             "no source could be read for {domain}; try again later"
@@ -555,7 +618,7 @@ fn scan(domain: &Domain, current: bool, settings: &Settings, json: bool) -> Resu
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     if json {
-        return Ok(report::names_json(&rows));
+        return Ok((report::names_json(&rows), code));
     }
     let mut out = String::new();
     for row in &rows {
@@ -567,7 +630,7 @@ fn scan(domain: &Domain, current: bool, settings: &Settings, json: bool) -> Resu
         plural(rows.len(), "name"),
         answered.join(" and ")
     ));
-    Ok(out)
+    Ok((out, code))
 }
 
 fn now() -> String {
@@ -610,6 +673,12 @@ fn progress(text: &str) {
     }
 }
 
+/// Something the reader must know, such as a source that failed: always on
+/// standard error, so a cron mail or a log keeps it too.
+fn note(text: &str) {
+    eprintln!("note: {}", report::clean(text));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +693,106 @@ mod tests {
         }
         assert_eq!(since_time("2026-12-01").unwrap(), "2026-12-01T00:00:00Z");
         assert!(since_time("soon").is_err());
+    }
+
+    fn outcome(state: State, new: &[&str]) -> Outcome {
+        Outcome {
+            domain: Domain::parse("example.com").unwrap(),
+            state,
+            first_look: false,
+            new: new
+                .iter()
+                .map(|n| NameRow {
+                    domain: "example.com".into(),
+                    name: (*n).into(),
+                    wildcard: false,
+                    first_seen: "t".into(),
+                    source: "crt.sh".into(),
+                })
+                .collect(),
+            found: new.len(),
+            answered: Vec::new(),
+            failures: Vec::new(),
+        }
+    }
+
+    fn delivery(problem: Option<&str>) -> notify::Delivery {
+        notify::Delivery {
+            id: 1,
+            kind: "webhook".into(),
+            sent: 0,
+            warnings: 0,
+            left: 0,
+            problem: problem.map(Into::into),
+        }
+    }
+
+    fn hints(dangling: bool) -> report::Takeovers {
+        let chain = vec!["a.example.com".to_string(), "gone.example.net".to_string()];
+        let hint = if dangling {
+            takeover::Hint::Dangling {
+                chain,
+                service: None,
+                strong: false,
+            }
+        } else {
+            takeover::Hint::CheckService {
+                chain,
+                service: "Example",
+            }
+        };
+        let finding = takeover::Finding {
+            name: "a.example.com".into(),
+            hint,
+            news: false,
+        };
+        report::Takeovers::from([("example.com".to_string(), vec![finding])])
+    }
+
+    #[test]
+    fn run_exit_codes_follow_the_contract() {
+        let quiet = [outcome(State::Checked, &[])];
+        let news = [outcome(State::Checked, &["new.example.com"])];
+        let none = report::Takeovers::new();
+        let code = |o: &[Outcome], t: &report::Takeovers, s: &[notify::Delivery], i: bool| {
+            run_code(o, t, s, i)
+        };
+        assert_eq!(code(&quiet, &none, &[], false), ExitCode::SUCCESS);
+        assert_eq!(code(&news, &none, &[], false), ExitCode::from(3));
+        // Partial, not checked, an undelivered alert or an unfinished
+        // takeover check: the news may not be all the news.
+        assert_eq!(
+            code(
+                &[outcome(State::Partly, &["n.example.com"])],
+                &none,
+                &[],
+                false
+            ),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            code(&[outcome(State::NotChecked, &[])], &none, &[], false),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            code(&news, &none, &[delivery(Some("refused"))], false),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            code(&news, &none, &[delivery(None)], false),
+            ExitCode::from(3)
+        );
+        assert_eq!(code(&quiet, &none, &[], true), ExitCode::from(2));
+        // A service worth a look is not a finding; a dangling name is, and wins.
+        assert_eq!(code(&quiet, &hints(false), &[], false), ExitCode::SUCCESS);
+        assert_eq!(
+            code(
+                &[outcome(State::NotChecked, &[])],
+                &hints(true),
+                &[delivery(Some("x"))],
+                true
+            ),
+            ExitCode::from(1)
+        );
     }
 }
