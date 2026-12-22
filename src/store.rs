@@ -3,7 +3,7 @@
 //! Names are never forgotten, so a source that misses some for a day cannot
 //! make them "new" again the next.
 
-use crate::name::{Domain, Found};
+use crate::name::{self, Domain, Found};
 use crate::source::Source;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::File;
@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS takeover_pending (
     PRIMARY KEY (channel, domain, name),
     FOREIGN KEY (domain, name) REFERENCES names(domain, name) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS muted (pattern TEXT PRIMARY KEY);
 ";
+/// Still 2: files gained the `muted` table in 1.0, which 0.2 and 0.3 ignore.
 const VERSION: i64 = 2;
 
 /// A takeover warning waiting to be sent: domain, name and the warning.
@@ -79,6 +81,14 @@ pub struct NameRow {
     pub wildcard: bool,
     pub first_seen: String,
     pub source: String,
+}
+
+/// What [`Store::record`] found to be new.
+#[derive(Debug, Default)]
+pub struct Recorded {
+    pub new: Vec<NameRow>,
+    /// New as well, but nobody wants to hear of them.
+    pub muted: usize,
 }
 
 /// Where alerts go: a webhook address or token (secret, never printed in
@@ -235,9 +245,10 @@ impl Store {
         found: &[(Found, Source)],
         now: &str,
         first_look: bool,
-    ) -> Result<Vec<NameRow>, String> {
+    ) -> Result<Recorded, String> {
+        let patterns = self.muted()?;
         let tx = self.db.transaction().map_err(sql)?;
-        let mut new = Vec::new();
+        let mut recorded = Recorded::default();
         {
             let mut insert = tx
                 .prepare(
@@ -254,10 +265,14 @@ impl Store {
             for (name, source) in found {
                 let params = params![domain.as_str(), name.name, name.wildcard, now, source.id()];
                 if insert.execute(params).map_err(sql)? == 1 && !first_look {
+                    if patterns.iter().any(|p| name::fits(p, &name.name)) {
+                        recorded.muted += 1;
+                        continue;
+                    }
                     queue
                         .execute(params![domain.as_str(), name.name])
                         .map_err(sql)?;
-                    new.push(NameRow {
+                    recorded.new.push(NameRow {
                         domain: domain.to_string(),
                         name: name.name.clone(),
                         wildcard: name.wildcard,
@@ -268,7 +283,56 @@ impl Store {
             }
         }
         tx.commit().map_err(sql)?;
-        Ok(new)
+        Ok(recorded)
+    }
+
+    /// The patterns of names not to be told about.
+    pub fn muted(&self) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .db
+            .prepare("SELECT pattern FROM muted ORDER BY pattern")
+            .map_err(sql)?;
+        let rows = statement.query_map([], |row| row.get(0)).map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    /// Also takes names that fit out of the queue. Gives how many
+    /// were waiting there, or `None` if the pattern was muted already.
+    pub fn mute(&mut self, pattern: &str) -> Result<Option<usize>, String> {
+        let tx = self.db.transaction().map_err(sql)?;
+        if tx
+            .execute(
+                "INSERT OR IGNORE INTO muted (pattern) VALUES (?1)",
+                [pattern],
+            )
+            .map_err(sql)?
+            == 0
+        {
+            return Ok(None);
+        }
+        let waiting: Vec<String> = {
+            let mut statement = tx
+                .prepare("SELECT DISTINCT name FROM pending")
+                .map_err(sql)?;
+            let rows = statement.query_map([], |row| row.get(0)).map_err(sql)?;
+            rows.collect::<Result<_, _>>().map_err(sql)?
+        };
+        let mut dropped = 0;
+        for waiting in waiting.iter().filter(|w| name::fits(pattern, w)) {
+            tx.execute("DELETE FROM pending WHERE name = ?1", [waiting])
+                .map_err(sql)?;
+            dropped += 1;
+        }
+        tx.commit().map_err(sql)?;
+        Ok(Some(dropped))
+    }
+
+    pub fn unmute(&self, pattern: &str) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute("DELETE FROM muted WHERE pattern = ?1", [pattern])
+            .map_err(sql)?;
+        Ok(changed == 1)
     }
 
     /// After every check, whatever happened. `checked` sets the first look
@@ -374,11 +438,11 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
-    /// Every name of a domain that DNS can be asked about (no wildcards).
+    /// Every name of a domain, wildcards too.
     pub fn names_of(&self, domain: &Domain) -> Result<Vec<String>, String> {
         let mut statement = self
             .db
-            .prepare("SELECT name FROM names WHERE domain = ?1 AND wildcard = 0 ORDER BY name")
+            .prepare("SELECT name FROM names WHERE domain = ?1 ORDER BY name")
             .map_err(sql)?;
         let rows = statement
             .query_map([domain.as_str()], |row| row.get(0))
@@ -550,6 +614,7 @@ mod tests {
             store
                 .record(&d, &first, "2026-01-01T01:00:00Z", true)
                 .unwrap()
+                .new
                 .is_empty()
         );
         store
@@ -561,12 +626,14 @@ mod tests {
         let second = [found("a.example.com"), found("c.example.com")];
         let new = store
             .record(&d, &second, "2026-01-02T00:00:00Z", false)
-            .unwrap();
+            .unwrap()
+            .new;
         assert_eq!(names(&new), ["c.example.com"]);
         let third = [found("b.example.com"), found("*.d.example.com")];
         let new = store
             .record(&d, &third, "2026-01-03T00:00:00Z", false)
-            .unwrap();
+            .unwrap()
+            .new;
         assert_eq!(names(&new), ["*.d.example.com"]);
         assert!(new[0].wildcard);
 
@@ -584,6 +651,32 @@ mod tests {
         assert!(store.remove_domain(&d).unwrap());
         assert!(store.pending(discord).unwrap().is_empty());
         assert!(store.seen(None, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn muted_names_are_remembered_and_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("s.db")).unwrap();
+        let d = Domain::parse("example.com").unwrap();
+        store.add_domain(&d, "t").unwrap();
+        let id = store.add_channel("webhook", "https://x", "").unwrap();
+        let waiting = [found("pr-1.example.com"), found("www.example.com")];
+        assert_eq!(store.record(&d, &waiting, "t", false).unwrap().new.len(), 2);
+
+        assert_eq!(store.mute("pr-*.example.com").unwrap(), Some(1));
+        assert_eq!(store.mute("pr-*.example.com").unwrap(), None);
+        assert_eq!(names(&store.pending(id).unwrap()), ["www.example.com"]);
+        let more = [found("pr-2.example.com"), found("api.example.com")];
+        let recorded = store.record(&d, &more, "t", false).unwrap();
+        assert_eq!(names(&recorded.new), ["api.example.com"]);
+        assert_eq!(recorded.muted, 1);
+
+        // Unmuting does not bring old ones back as news.
+        assert!(store.unmute("pr-*.example.com").unwrap());
+        assert!(!store.unmute("pr-*.example.com").unwrap());
+        let again = [found("pr-2.example.com"), found("pr-3.example.com")];
+        let recorded = store.record(&d, &again, "t", false).unwrap();
+        assert_eq!(names(&recorded.new), ["pr-3.example.com"]);
     }
 
     #[test]

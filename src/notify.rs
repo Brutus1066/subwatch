@@ -157,8 +157,11 @@ pub fn send_pending(
             let (live, dead): (Vec<_>, Vec<_>) = rows
                 .into_iter()
                 .partition(|r| dns.get(&r.name).is_none_or(Dns::is_live));
-            let (expired, kept): (Vec<_>, Vec<_>) =
-                dead.into_iter().partition(|r| is_older(&r.first_seen, now));
+            // A name is given up only when DNS says that it is not there, not
+            // when nobody answered.
+            let (expired, kept): (Vec<_>, Vec<_>) = dead.into_iter().partition(|r| {
+                dns.get(&r.name) == Some(&Dns::None) && is_older(&r.first_seen, now)
+            });
             store.mark_sent(channel.id, &expired)?;
             waiting = kept.len();
             rows = live;
@@ -325,6 +328,10 @@ mod tests {
         let web = Fake::default();
         let out = send_pending(&mut store, &web, &dns, true, "2026-12-05T00:00:00Z").unwrap();
         assert!(out.is_empty() && store.pending(id).unwrap().len() == 1);
+        // Late, but DNS was down: the name must not be lost.
+        let silent = BTreeMap::from([("dead.example.com".to_string(), Dns::Unknown)]);
+        send_pending(&mut store, &web, &silent, true, "2026-12-20T00:00:00Z").unwrap();
+        assert_eq!(store.pending(id).unwrap().len(), 1);
         send_pending(&mut store, &web, &dns, true, "2026-12-20T00:00:00Z").unwrap();
         assert!(store.pending(id).unwrap().is_empty());
         assert!(web.posted.lock().unwrap().is_empty());

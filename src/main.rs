@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use subwatch::check::{self, Fetcher, Outcome, Settings, State};
+use subwatch::dns::SystemDns;
 use subwatch::http::Https;
-use subwatch::name::Domain;
+use subwatch::name::{self, Domain};
 use subwatch::notify::{self, Kind};
 use subwatch::report;
 use subwatch::resolve::{self, Dns};
 use subwatch::source::crtsh;
 use subwatch::store::{DomainRow, NameRow, Store};
-use subwatch::takeover::{self, SystemDns};
+use subwatch::takeover;
 
 /// Get told once when a new subdomain of a domain you watch appears in
 /// Certificate Transparency logs.
@@ -27,12 +28,13 @@ use subwatch::takeover::{self, SystemDns};
   subwatch watch --every 6h
   subwatch seen --since 7d
   subwatch run --takeover
+  subwatch mute *.preview.example.com
   subwatch takeover example.com
   subwatch scan example.com
 
-Exit codes: 0 nothing new, 3 new names, 1 a possible takeover (a name that
-points to something that does not exist), 2 a domain could not be checked or
-an alert was not delivered."
+Exit codes: 0 nothing new, 3 new names, 1 a possible takeover or broken alias
+(a name that points to something that does not exist), 2 a domain or DNS could
+not be checked, or an alert was not delivered."
 )]
 struct Cli {
     /// The file subwatch keeps everything in [env: SUBWATCH_DB]
@@ -75,6 +77,19 @@ enum Command {
         every: Duration,
         #[command(flatten)]
         run: RunOptions,
+    },
+    /// Never report new names that fit a pattern, such as *.preview.example.com
+    ///
+    /// They are still recorded, shown by `seen` and checked for takeovers.
+    /// Without a pattern, shows those set.
+    Mute {
+        #[arg(value_parser = name::parse_pattern)]
+        patterns: Vec<String>,
+    },
+    /// Report names that fit a muted pattern again, from now on
+    Unmute {
+        #[arg(required = true, value_parser = name::parse_pattern)]
+        patterns: Vec<String>,
     },
     /// Where alerts for new names are sent
     #[command(subcommand)]
@@ -288,6 +303,47 @@ fn run(cli: Cli) -> Result<(String, ExitCode), String> {
             drop(out);
             std::thread::sleep(every);
         },
+        Command::Mute { patterns } => {
+            let mut store = open()?;
+            let _lock = store.lock()?;
+            let mut out = String::new();
+            for pattern in &patterns {
+                out.push_str(&match store.mute(pattern)? {
+                    None => format!("{pattern} is muted already.\n"),
+                    Some(0) => format!("{pattern} is muted.\n"),
+                    Some(count) => format!(
+                        "{pattern} is muted, and {} no longer waiting to be sent.\n",
+                        match count {
+                            1 => "1 name is".to_string(),
+                            _ => format!("{count} names are"),
+                        }
+                    ),
+                });
+            }
+            if patterns.is_empty() {
+                let muted = store.muted()?;
+                out = muted.iter().map(|p| format!("{p}\n")).collect();
+                if muted.is_empty() {
+                    out.push_str(
+                        "Nothing is muted. Example: subwatch mute *.preview.example.com\n",
+                    );
+                }
+            }
+            done(out)
+        }
+        Command::Unmute { patterns } => {
+            let store = open()?;
+            let _lock = store.lock()?;
+            let mut out = String::new();
+            for pattern in &patterns {
+                let text = match store.unmute(pattern)? {
+                    true => "is reported again, from now on",
+                    false => "was not muted",
+                };
+                out.push_str(&format!("{pattern} {text}.\n"));
+            }
+            done(out)
+        }
         Command::Notify(command) => notify_command(&open()?, command),
         Command::Seen {
             domain,
@@ -324,6 +380,20 @@ fn run_once(
     }
     let outcomes = check_rows(store, &rows, &options.sources.settings())?;
     let mut dns: BTreeMap<String, Dns> = BTreeMap::new();
+    let mut dns_incomplete = false;
+    // Started once, and only when there is something to ask.
+    let system = match options.resolve || options.only_live || options.takeover {
+        true => Some(SystemDns::new()),
+        false => None,
+    };
+    let system = match system.transpose() {
+        Ok(system) => system,
+        Err(why) => {
+            note(&format!("DNS lookups skipped: {why}"));
+            dns_incomplete = true;
+            None
+        }
+    };
     if options.resolve || options.only_live {
         let mut names: BTreeSet<String> = outcomes
             .iter()
@@ -334,30 +404,36 @@ fn run_once(
             names.extend(store.pending(channel.id)?.into_iter().map(|r| r.name));
         }
         let names: Vec<String> = names.into_iter().collect();
-        dns = resolve::resolve(&names, resolve::system);
+        dns = resolve::resolve(&names, |names| {
+            system
+                .as_ref()
+                .map(|s| s.addresses(names))
+                .unwrap_or_default()
+        });
+        let unknown = dns.values().filter(|d| **d == Dns::Unknown).count();
+        if unknown > 0 {
+            dns_incomplete = true;
+            note(&format!(
+                "DNS did not answer for {}",
+                plural(unknown, "new name")
+            ));
+        }
     }
     let mut takeovers = report::Takeovers::new();
-    let mut takeover_incomplete = false;
-    if options.takeover {
-        match SystemDns::new() {
-            Ok(dns) => {
-                for outcome in outcomes.iter().filter(|o| o.state != State::NotChecked) {
-                    let survey = takeover::survey(store, &dns, &outcome.domain)?;
-                    if survey.unsure > 0 {
-                        takeover_incomplete = true;
-                        note(&format!(
-                            "{}: DNS did not answer for {}; their takeover check waits for the next run",
-                            outcome.domain,
-                            plural(survey.unsure, "name")
-                        ));
-                    }
-                    takeovers.insert(outcome.domain.to_string(), survey.found);
-                }
+    if let Some(system) = system.as_ref().filter(|_| options.takeover) {
+        // Every domain, also one whose certificates could not be read just
+        // now: the names known so far can start to dangle on any day.
+        for outcome in &outcomes {
+            let survey = takeover::survey(store, system, &outcome.domain)?;
+            if survey.unsure > 0 {
+                dns_incomplete = true;
+                note(&format!(
+                    "{}: DNS did not answer for {}; their takeover check waits for the next run",
+                    outcome.domain,
+                    plural(survey.unsure, "name")
+                ));
             }
-            Err(why) => {
-                note(&format!("takeover check skipped: {why}"));
-                takeover_incomplete = true;
-            }
+            takeovers.insert(outcome.domain.to_string(), survey.found);
         }
     }
     let web = Https::new(Duration::from_secs(30), true);
@@ -367,7 +443,7 @@ fn run_once(
     } else {
         report::run_text(&outcomes, &dns, &takeovers) + &report::deliveries_text(&sent)
     };
-    let code = run_code(&outcomes, &takeovers, &sent, takeover_incomplete);
+    let code = run_code(&outcomes, &takeovers, &sent, dns_incomplete);
     Ok((text, code))
 }
 
@@ -377,10 +453,10 @@ fn run_code(
     outcomes: &[Outcome],
     takeovers: &report::Takeovers,
     sent: &[notify::Delivery],
-    takeover_incomplete: bool,
+    dns_incomplete: bool,
 ) -> ExitCode {
     let found = takeovers.values().flatten().any(|f| f.hint.is_dangling());
-    let unchecked = takeover_incomplete
+    let unchecked = dns_incomplete
         || outcomes.iter().any(|o| o.state != State::Checked)
         || sent.iter().any(|d| d.problem.is_some());
     let changed = outcomes.iter().any(|o| !o.new.is_empty());
@@ -445,20 +521,31 @@ fn takeover_command(
     }
     let mut out = String::new();
     for (domain, found) in &all {
+        let claimable = found.iter().filter(|f| f.hint.is_claimable()).count();
         let dangling = found.iter().filter(|f| f.hint.is_dangling()).count();
-        let text = match (found.len(), dangling) {
-            (0, _) => "no takeover hints".to_string(),
-            (_, 0) => format!("{} to check", plural(found.len(), "name")),
-            (_, n) => format!(
-                "{} POSSIBLE TAKEOVER, {} in all",
-                plural(n, "name"),
-                found.len()
-            ),
+        let parts: Vec<String> = [
+            (claimable, "POSSIBLE TAKEOVER"),
+            (dangling - claimable, "BROKEN"),
+            (found.len() - dangling, "to check"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{} {what}", plural(*count, "name")))
+        .collect();
+        let text = match parts.is_empty() {
+            true => "no takeover hints".to_string(),
+            false => parts.join(", "),
         };
         out.push_str(&format!("{domain}  {text}\n"));
         let mut found = found.clone();
-        // Dangling names first.
-        found.sort_by_key(|f| (!f.hint.is_dangling(), f.name.clone()));
+        // The worst first.
+        found.sort_by_key(|f| {
+            (
+                !f.hint.is_claimable(),
+                !f.hint.is_dangling(),
+                f.name.clone(),
+            )
+        });
         for finding in &found {
             report::finding_line(&mut out, finding);
         }
@@ -572,7 +659,8 @@ fn scan(
     let mut found = Vec::new();
     let mut answered = Vec::new();
     if let Some((source, batch)) = &fetched.crtsh {
-        found.extend(batch.names.iter().map(|f| (f.clone(), source.id())));
+        let all = batch.names.iter().chain(&batch.old);
+        found.extend(all.map(|f| (f.clone(), source.id())));
         answered.push(source.id());
     }
     if let Some(batch) = &fetched.certspotter {
@@ -710,6 +798,7 @@ mod tests {
                     source: "crt.sh".into(),
                 })
                 .collect(),
+            muted: 0,
             found: new.len(),
             answered: Vec::new(),
             failures: Vec::new(),
@@ -732,8 +821,7 @@ mod tests {
         let hint = if dangling {
             takeover::Hint::Dangling {
                 chain,
-                service: None,
-                strong: false,
+                claim: takeover::Claim::Domain("example.net".into()),
             }
         } else {
             takeover::Hint::CheckService {

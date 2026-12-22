@@ -2,6 +2,7 @@
 //! in Certificate Transparency logs.
 
 pub mod check;
+pub mod dns;
 pub mod http;
 pub mod name;
 pub mod notify;

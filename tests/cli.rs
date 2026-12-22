@@ -37,6 +37,8 @@ fn wrong_usage() {
         &["add"],
         &["add", "localhost"],
         &["watch", "--every", "5m"],
+        &["mute", "*.com"],
+        &["unmute"],
         &["seen", "--since", "soon"],
         &["notify", "add", "webhook", "http://example.com/"],
         &["notify", "add", "ntfy", "a/b"],
@@ -55,6 +57,19 @@ fn empty_store_answers_without_the_network() {
     assert!(text(&run(&db, &["run"], "")).contains("subwatch add"));
     assert_eq!(text(&run(&db, &["list", "--json"], "")), "[]\n");
     assert!(text(&run(&db, &["remove", "example.com"], "")).contains("was not watched"));
+}
+
+#[test]
+fn patterns_are_kept_until_unmuted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    assert!(text(&run(&db, &["mute"], "")).contains("Nothing is muted"));
+    let pattern = "*.preview.example.com";
+    assert!(text(&run(&db, &["mute", pattern], "")).contains("is muted."));
+    assert!(text(&run(&db, &["mute", pattern], "")).contains("already"));
+    assert_eq!(text(&run(&db, &["mute"], "")), format!("{pattern}\n"));
+    assert!(text(&run(&db, &["unmute", pattern], "")).contains("again"));
+    assert!(text(&run(&db, &["unmute", pattern], "")).contains("was not muted"));
 }
 
 #[test]

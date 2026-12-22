@@ -23,7 +23,7 @@ pub struct Settings {
 }
 
 /// Lets tests replace the crt.sh database.
-pub type Database<'a> = &'a (dyn Fn(&Domain, bool) -> Result<Batch, String> + Sync);
+pub type Database<'a> = &'a (dyn Fn(&Domain, Option<&str>) -> Result<Batch, String> + Sync);
 
 pub struct Fetcher<'a> {
     pub web: &'a dyn Web,
@@ -43,13 +43,15 @@ impl Fetcher<'_> {
     pub fn fetch(&self, row: &DomainRow) -> Fetched {
         let domain = &row.domain;
         let history = row.baseline.is_none();
+        let since = row.baseline.as_deref().and_then(days_before_slack);
+        let since = since.as_deref();
         let mut fetched = Fetched::default();
-        match crtsh::website(self.web, domain, history) {
+        match crtsh::website(self.web, domain, since) {
             Ok(batch) => fetched.crtsh = Some((Source::CrtSh, batch)),
             Err(why) => {
                 fetched.failures.push((Source::CrtSh, why));
                 if !self.settings.no_database {
-                    match (self.database)(domain, history) {
+                    match (self.database)(domain, since) {
                         Ok(batch) => fetched.crtsh = Some((Source::CrtShDatabase, batch)),
                         Err(why) => fetched.failures.push((Source::CrtShDatabase, why)),
                     }
@@ -73,9 +75,8 @@ impl Fetcher<'_> {
             || fetched.crtsh.is_none()
             || doubtful;
         if wanted {
-            let since = row.baseline.as_deref().and_then(days_before_slack);
             let cursor = row.cursor.as_deref();
-            match certspotter::issuances(self.web, domain, key, cursor, since.as_deref()) {
+            match certspotter::issuances(self.web, domain, key, cursor, since) {
                 Ok(batch) => fetched.certspotter = Some(batch),
                 Err(why) => fetched.failures.push((Source::CertSpotter, why)),
             }
@@ -126,6 +127,8 @@ pub struct Outcome {
     /// This was the first full look, so nothing is news yet.
     pub first_look: bool,
     pub new: Vec<NameRow>,
+    /// New names that fit a muted pattern.
+    pub muted: usize,
     /// Names the sources gave this time, under the domain.
     pub found: usize,
     pub answered: Vec<Source>,
@@ -155,12 +158,18 @@ pub fn apply(
     let mut failures = fetched.failures;
     let mut answered = Vec::new();
     let mut new = Vec::new();
+    let mut muted = 0;
     let mut found = std::collections::BTreeSet::new();
     let mut complete = false;
     if let Some((source, batch)) = &fetched.crtsh {
-        let list: Vec<_> = batch.names.iter().map(|f| (f.clone(), *source)).collect();
-        new.extend(store.record(domain, &list, now, first_look)?);
-        found.extend(batch.names.iter().cloned());
+        let with_source = |set: &std::collections::BTreeSet<crate::name::Found>| {
+            set.iter().map(|f| (f.clone(), *source)).collect::<Vec<_>>()
+        };
+        store.record(domain, &with_source(&batch.old), now, true)?;
+        let recorded = store.record(domain, &with_source(&batch.names), now, first_look)?;
+        new.extend(recorded.new);
+        muted += recorded.muted;
+        found.extend(batch.names.iter().chain(&batch.old).cloned());
         answered.push(*source);
         complete |= batch.complete;
         if let Some(problem) = &batch.problem {
@@ -180,7 +189,9 @@ pub fn apply(
             .iter()
             .map(|f| (f.clone(), Source::CertSpotter))
             .collect();
-        new.extend(store.record(domain, &list, now, first_look)?);
+        let recorded = store.record(domain, &list, now, first_look)?;
+        new.extend(recorded.new);
+        muted += recorded.muted;
         found.extend(batch.names.iter().chain(&batch.old).cloned());
         answered.push(Source::CertSpotter);
         complete |= batch.complete;
@@ -199,6 +210,7 @@ pub fn apply(
         state,
         first_look: first_look && state == State::Checked,
         new,
+        muted,
         found: found.len(),
         answered,
         failures,
@@ -250,7 +262,7 @@ mod tests {
         apply(store, &row, fetched, "2026-12-10T00:00:00Z").unwrap()
     }
 
-    fn no_database(_: &Domain, _: bool) -> Result<Batch, String> {
+    fn no_database(_: &Domain, _: Option<&str>) -> Result<Batch, String> {
         Err("refused".into())
     }
 
@@ -341,8 +353,8 @@ mod tests {
         let (_dir, mut store, _) = setup();
         let web = Fake::default();
         let settings = Settings::default();
-        let database = |d: &Domain, history: bool| {
-            assert!(history);
+        let database = |d: &Domain, since: Option<&str>| {
+            assert_eq!(since, None);
             let mut batch = Batch {
                 complete: true,
                 ..Batch::default()

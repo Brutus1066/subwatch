@@ -87,6 +87,41 @@ pub fn normalize(raw: &str, domain: &Domain) -> Option<Found> {
     })
 }
 
+/// Names not to be told about, such as `*.preview.example.com`. `*` stands for
+/// anything, dots included.
+pub fn parse_pattern(input: &str) -> Result<String, String> {
+    let text = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    // The last two labels in full, so that nobody mutes everything by mistake.
+    let labels: Vec<&str> = text.rsplit('.').collect();
+    let is_fixed = labels.len() >= 2 && labels[..2].iter().all(|label| !label.contains('*'));
+    if !is_fixed || !is_hostname(&text.replace('*', "x"), true) {
+        return Err(format!(
+            "{} is not a pattern; give one such as *.preview.example.com",
+            input.trim()
+        ));
+    }
+    Ok(text)
+}
+
+pub fn fits(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 /// Letters, digits and inner hyphens in labels of 1 to 63, at most 253 in all.
 /// Certificates sometimes carry `_` (such as `_dmarc`), so names may too.
 fn is_hostname(text: &str, underscore: bool) -> bool {
@@ -137,6 +172,39 @@ mod tests {
             assert!(Domain::parse(bad).is_err(), "{bad}");
         }
         assert!(Domain::parse("xn--bcher-kva.de").is_ok());
+    }
+
+    #[test]
+    fn patterns() {
+        assert_eq!(
+            parse_pattern(" *.Preview.example.com. ").as_deref(),
+            Ok("*.preview.example.com")
+        );
+        for bad in [
+            "*",
+            "*.com",
+            "a.*.com",
+            "*.example.*",
+            "com",
+            "",
+            "a b.example.com",
+        ] {
+            assert!(parse_pattern(bad).is_err(), "{bad}");
+        }
+        for (pattern, name, is_fit) in [
+            ("*.pr.example.com", "a.b.pr.example.com", true),
+            ("*.pr.example.com", "pr.example.com", false),
+            ("pr-*.example.com", "pr-12.example.com", true),
+            ("pr-*.example.com", "apr-12.example.com", false),
+            ("a*b*.example.com", "axbyb.example.com", true),
+            ("a*b*.example.com", "ax.example.com", false),
+            ("x.example.com", "x.example.com", true),
+            ("x.example.com", "x.example.com.y", false),
+            // The two halves may not share characters.
+            ("ab*b.example.com", "ab.example.com", false),
+        ] {
+            assert_eq!(fits(pattern, name), is_fit, "{pattern} {name}");
+        }
     }
 
     #[test]

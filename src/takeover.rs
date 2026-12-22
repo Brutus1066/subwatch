@@ -7,12 +7,15 @@
 use crate::name::Domain;
 use crate::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 /// CNAME hops followed before giving up.
 const MAX_HOPS: usize = 8;
-const TIMEOUT: Duration = Duration::from_secs(6);
-const AT_ONCE: usize = 24;
+
+/// Endings under which anyone can register a domain, besides the single-label
+/// ones such as `com`: these words before a two-letter country.
+const SECOND_LEVEL: &[&str] = &[
+    "ac", "co", "com", "edu", "gob", "gov", "ltd", "me", "ne", "net", "nom", "or", "org", "plc",
+];
 
 /// Services where a name can be claimed by anyone once its owner deleted it.
 /// `dns_tells` is true where a deleted one no longer exists in DNS, so a
@@ -31,13 +34,13 @@ const SERVICES: &[(&str, &str, bool)] = &[
     ("azurecontainer.io", "Azure Container Instances", true),
     ("database.windows.net", "Azure SQL", true),
     ("search.windows.net", "Azure Search", true),
+    ("azuredatalakestore.net", "Azure Data Lake", true),
+    ("trydiscourse.com", "Discourse", true),
     ("azurecr.io", "Azure Container Registry", true),
     ("redis.cache.windows.net", "Azure Cache", true),
     ("servicebus.windows.net", "Azure Service Bus", true),
     ("trafficmanager.net", "Azure Traffic Manager", true),
     ("visualstudio.com", "Azure DevOps", true),
-    ("s3.amazonaws.com", "AWS S3", false),
-    ("s3-website", "AWS S3 website", false),
     ("github.io", "GitHub Pages", false),
     ("herokuapp.com", "Heroku", false),
     ("herokudns.com", "Heroku", false),
@@ -53,6 +56,19 @@ const SERVICES: &[(&str, &str, bool)] = &[
     ("ngrok.io", "ngrok", false),
     ("agilecrm.com", "Agile CRM", false),
     ("domains.smugmug.com", "SmugMug", false),
+    ("airee.ru", "Airee", false),
+    ("animaapp.io", "Anima", false),
+    ("furyns.com", "Gemfury", false),
+    ("hatenablog.com", "Hatena Blog", false),
+    ("helpjuice.com", "Helpjuice", false),
+    ("helprace.com", "Helprace", false),
+    ("launchrock.com", "LaunchRock", false),
+    ("read.uberflip.com", "Uberflip", false),
+    ("s.strikinglydns.com", "Strikingly", false),
+    ("stats.uptimerobot.com", "UptimeRobot", false),
+    ("surveysparrow.com", "SurveySparrow", false),
+    ("worksites.net", "Worksites", false),
+    ("youtrack.cloud", "JetBrains YouTrack", false),
 ];
 
 /// What DNS says about one name.
@@ -74,15 +90,22 @@ pub trait Lookup: Sync {
     fn cnames(&self, names: &[String]) -> BTreeMap<String, Answer>;
 }
 
+/// Who could create the name that is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Anyone with an account at this service.
+    Service(&'static str),
+    /// Anyone who registers this domain, which does not exist.
+    Domain(String),
+    /// Whoever runs the names under this one. Mostly just a broken alias, but
+    /// it may be a hosting service that is not on the list.
+    Unclear(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hint {
     /// The chain ends in a name that does not exist, outside the domain.
-    Dangling {
-        chain: Vec<String>,
-        service: Option<&'static str>,
-        /// The service is one where a missing name is strong evidence.
-        strong: bool,
-    },
+    Dangling { chain: Vec<String>, claim: Claim },
     /// It points to a service known for takeovers; DNS cannot tell whether
     /// the thing behind it still exists.
     CheckService {
@@ -94,6 +117,17 @@ pub enum Hint {
 impl Hint {
     pub fn is_dangling(&self) -> bool {
         matches!(self, Self::Dangling { .. })
+    }
+
+    /// Dangling, and it is known how someone else could take it.
+    pub fn is_claimable(&self) -> bool {
+        matches!(
+            self,
+            Self::Dangling {
+                claim: Claim::Service(_) | Claim::Domain(_),
+                ..
+            }
+        )
     }
 
     pub fn chain(&self) -> &[String] {
@@ -109,42 +143,97 @@ impl Hint {
 
     pub fn service(&self) -> Option<&'static str> {
         match self {
-            Self::Dangling { service, .. } => *service,
-            Self::CheckService { service, .. } => Some(service),
+            Self::Dangling {
+                claim: Claim::Service(service),
+                ..
+            }
+            | Self::CheckService { service, .. } => Some(service),
+            Self::Dangling { .. } => None,
         }
     }
 
     /// One line, for the screen and for chat messages.
     pub fn text(&self) -> String {
-        let service = self
-            .service()
-            .map(|s| format!(" ({s})"))
-            .unwrap_or_default();
+        let target = self.target();
         match self {
-            Self::Dangling { .. } => format!(
-                "POSSIBLE TAKEOVER: points to {}{service}, which does not exist",
-                self.target()
-            ),
-            Self::CheckService { .. } => format!(
-                "points to {}{service}; check that it is still yours",
-                self.target()
-            ),
+            Self::Dangling { claim, .. } => match claim {
+                Claim::Service(service) => format!(
+                    "POSSIBLE TAKEOVER: points to {target} ({service}), which does not exist"
+                ),
+                Claim::Domain(domain) => format!(
+                    "POSSIBLE TAKEOVER: points to {target}, and the domain {domain} does not \
+                     exist, so someone else may be able to register it"
+                ),
+                Claim::Unclear(parent) => format!(
+                    "BROKEN: points to {target}, which does not exist. A takeover is possible \
+                     if others can create names under {parent}"
+                ),
+            },
+            Self::CheckService { service, .. } => {
+                format!("points to {target} ({service}); check that it is still yours")
+            }
         }
     }
 }
 
 fn service_of(chain: &[String]) -> Option<(&'static str, bool)> {
     chain.iter().rev().find_map(|name| {
-        SERVICES.iter().find_map(|(suffix, service, strong)| {
-            let matches = if suffix.contains('.') {
-                name == suffix || name.ends_with(&format!(".{suffix}"))
-            } else {
-                // A label such as `s3-website` that appears with a region.
-                name.split('.').any(|label| label.starts_with(suffix))
-            };
+        let known = SERVICES.iter().find_map(|(suffix, service, strong)| {
+            let matches = name == suffix || name.ends_with(&format!(".{suffix}"));
             matches.then_some((*service, *strong))
-        })
+        });
+        known.or_else(|| s3(name))
     })
+}
+
+/// S3 names carry a region in many ways: `b.s3.eu-west-1.amazonaws.com`,
+/// `b.s3-website-eu-west-1.amazonaws.com`, `b.s3.amazonaws.com`.
+fn s3(name: &str) -> Option<(&'static str, bool)> {
+    let head = name
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| name.strip_suffix(".amazonaws.com.cn"))?;
+    let mut labels = head.split('.');
+    if labels.clone().any(|label| label.starts_with("s3-website")) {
+        return Some(("AWS S3 website", false));
+    }
+    labels
+        .any(|label| label == "s3" || label.starts_with("s3-"))
+        .then_some(("AWS S3", false))
+}
+
+/// `a.b.example.net`, `b.example.net`, `example.net` and `net`.
+fn with_parents(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |name| name.split_once('.').map(|(_, up)| up))
+}
+
+/// Whether anyone can register a domain directly under this ending.
+fn is_public_ending(name: &str) -> bool {
+    match name.split_once('.') {
+        None => true,
+        Some((word, country)) => country.len() == 2 && SECOND_LEVEL.contains(&word),
+    }
+}
+
+/// Who could create `target`, which does not exist. `answers` says which of
+/// the names above it exist.
+fn claim_of(target: &str, answers: &BTreeMap<String, Answer>) -> Claim {
+    // Everything under a missing name is missing too, so the highest counts.
+    let highest = with_parents(target)
+        .take_while(|name| *name == target || answers.get(*name) == Some(&Answer::Missing))
+        .last()
+        .unwrap_or(target);
+    match highest.split_once('.') {
+        // Only when it is certain that the ending itself exists.
+        Some((_, up)) if is_public_ending(up) && is_there(answers.get(up)) => {
+            Claim::Domain(highest.into())
+        }
+        Some((_, up)) => Claim::Unclear(up.into()),
+        None => Claim::Unclear(highest.into()),
+    }
+}
+
+fn is_there(answer: Option<&Answer>) -> bool {
+    matches!(answer, Some(Answer::Exists | Answer::Alias(_)))
 }
 
 /// What following the chains found.
@@ -156,14 +245,12 @@ pub struct Checked {
 }
 
 /// Follows the CNAME chains of `names` (all under `domain`) and gives a hint
-/// for those that deserve one. Wildcard certificate names are skipped.
+/// for those that deserve one. A name such as `*.example.com` asks for the
+/// wildcard record itself, which can dangle like any other.
 pub fn check(lookup: &dyn Lookup, domain: &Domain, names: &[String]) -> Checked {
     // name -> chain so far, for those still being followed
-    let mut open: BTreeMap<String, Vec<String>> = names
-        .iter()
-        .filter(|n| !n.starts_with("*."))
-        .map(|n| (n.clone(), Vec::new()))
-        .collect();
+    let mut open: BTreeMap<String, Vec<String>> =
+        names.iter().map(|n| (n.clone(), Vec::new())).collect();
     let mut ends: BTreeMap<String, (Vec<String>, Answer)> = BTreeMap::new();
     for _ in 0..=MAX_HOPS {
         if open.is_empty() {
@@ -198,6 +285,19 @@ pub fn check(lookup: &dyn Lookup, domain: &Domain, names: &[String]) -> Checked 
     let mut checked = Checked::default();
     // Still open after MAX_HOPS: a chain too long to follow.
     checked.unsure.extend(open.into_keys());
+    let outside =
+        |target: &str| target != domain.as_str() && !target.ends_with(&format!(".{domain}"));
+    // For a missing name outside the domain: which names above it exist?
+    let above: BTreeSet<String> = ends
+        .values()
+        .filter(|(chain, end)| *end == Answer::Missing && service_of(chain).is_none())
+        .filter_map(|(chain, _)| chain.last().filter(|target| outside(target)))
+        .flat_map(|target| with_parents(target).skip(1).map(String::from))
+        .collect();
+    let above = match above.is_empty() {
+        true => BTreeMap::new(),
+        false => lookup.cnames(&above.into_iter().collect::<Vec<_>>()),
+    };
     for (name, (chain, end)) in ends {
         if end == Answer::Unknown {
             checked.unsure.insert(name);
@@ -206,14 +306,15 @@ pub fn check(lookup: &dyn Lookup, domain: &Domain, names: &[String]) -> Checked 
         let Some(target) = chain.last() else {
             continue;
         };
-        let outside = !(target == domain.as_str() || target.ends_with(&format!(".{domain}")));
         let service = service_of(&chain);
         let hint = match end {
             // Inside your own domain it is only broken, not claimable.
-            Answer::Missing if outside => Hint::Dangling {
+            Answer::Missing if outside(target) => Hint::Dangling {
+                claim: match service {
+                    Some((service, _)) => Claim::Service(service),
+                    None => claim_of(target, &above),
+                },
                 chain,
-                service: service.map(|(s, _)| s),
-                strong: service.is_some_and(|(_, strong)| strong),
             },
             Answer::Exists => match service {
                 Some((service, false)) => Hint::CheckService { chain, service },
@@ -273,93 +374,6 @@ pub fn survey(store: &mut Store, lookup: &dyn Lookup, domain: &Domain) -> Result
     })
 }
 
-/// The system's DNS servers, through hickory, with a fixed time limit.
-pub struct SystemDns {
-    resolver: hickory_resolver::TokioResolver,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl SystemDns {
-    pub fn new() -> Result<Self, String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("could not start DNS lookups: {e}"))?;
-        let resolver = runtime.block_on(async {
-            let mut builder = hickory_resolver::Resolver::builder_tokio()
-                .map_err(|e| format!("could not read the DNS settings: {e}"))?;
-            let options = builder.options_mut();
-            options.timeout = TIMEOUT;
-            options.attempts = 2;
-            // Names are asked exactly as given, never with a search suffix.
-            options.ndots = 0;
-            builder
-                .build()
-                .map_err(|e| format!("could not start DNS lookups: {e}"))
-        })?;
-        Ok(Self { resolver, runtime })
-    }
-}
-
-impl Lookup for SystemDns {
-    fn cnames(&self, names: &[String]) -> BTreeMap<String, Answer> {
-        use hickory_resolver::net::{DnsError, NetError};
-        use hickory_resolver::proto::op::ResponseCode;
-        use hickory_resolver::proto::rr::{RData, RecordType};
-
-        let ask = |name: String| {
-            let resolver = self.resolver.clone();
-            async move {
-                let Ok(fqdn) = hickory_resolver::proto::rr::Name::from_ascii(format!("{name}."))
-                else {
-                    return (name, Answer::Unknown);
-                };
-                let lookup = resolver.lookup(fqdn.clone(), RecordType::CNAME);
-                let answer = match tokio::time::timeout(TIMEOUT * 2, lookup).await {
-                    Ok(Ok(found)) => found
-                        .answers()
-                        .iter()
-                        .find_map(|record| match &record.data {
-                            RData::CNAME(alias)
-                                if record.name.eq_case(&fqdn) || record.name == fqdn =>
-                            {
-                                let target = alias.0.to_ascii().to_ascii_lowercase();
-                                Some(Answer::Alias(target.trim_end_matches('.').to_string()))
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(Answer::Exists),
-                    Ok(Err(NetError::Dns(DnsError::NoRecordsFound(none)))) => {
-                        if none.response_code == ResponseCode::NXDomain {
-                            Answer::Missing
-                        } else {
-                            Answer::Exists
-                        }
-                    }
-                    _ => Answer::Unknown,
-                };
-                (name, answer)
-            }
-        };
-        let mut all = BTreeMap::new();
-        for chunk in names.chunks(AT_ONCE) {
-            let found = self.runtime.block_on(async {
-                let mut set = tokio::task::JoinSet::new();
-                for name in chunk {
-                    set.spawn(ask(name.clone()));
-                }
-                let mut found = Vec::new();
-                while let Some(result) = set.join_next().await {
-                    found.extend(result.ok());
-                }
-                found
-            });
-            all.extend(found);
-        }
-        all
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +403,7 @@ mod tests {
             ("gone.azurewebsites.net", Answer::Missing),
             ("blog.example.com", alias("old-brand.net")),
             ("old-brand.net", Answer::Missing),
+            ("net", Answer::Exists),
             ("docs.example.com", alias("me.github.io")),
             ("me.github.io", Answer::Exists),
             ("app.example.com", alias("lb.example.com")),
@@ -407,7 +422,6 @@ mod tests {
         ]
         .iter()
         .map(|n| format!("{n}.example.com"))
-        .chain(["*.example.com".to_string()])
         .collect();
         let domain = Domain::parse("example.com").unwrap();
         let hints = check(&dns, &domain, &names).hints;
@@ -415,13 +429,12 @@ mod tests {
             hints["shop.example.com"],
             Hint::Dangling {
                 chain: vec!["gone.azurewebsites.net".into()],
-                service: Some("Azure App Service"),
-                strong: true
+                claim: Claim::Service("Azure App Service"),
             }
         );
         let blog = &hints["blog.example.com"];
         assert!(blog.is_dangling() && blog.service().is_none());
-        assert!(blog.text().contains("old-brand.net, which does not exist"));
+        assert!(blog.text().contains("the domain old-brand.net does not"));
         assert_eq!(hints["docs.example.com"].service(), Some("GitHub Pages"));
         assert!(!hints["docs.example.com"].is_dangling());
         let keys: Vec<_> = hints.keys().map(String::as_str).collect();
@@ -487,28 +500,98 @@ mod tests {
         assert_eq!(store.pending_takeovers(id).unwrap().len(), 1);
     }
 
-    /// Real DNS: `cargo test -- --ignored`.
-    #[test]
-    #[ignore]
-    fn the_system_resolver_tells_the_three_answers_apart() {
-        let dns = SystemDns::new().unwrap();
-        let names = [
-            "www.github.com",
-            "github.com",
-            // `.invalid` never exists (RFC 6761); example.com answers any name.
-            "no-such-name-sw.invalid",
-        ];
-        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        let found = dns.cnames(&names);
-        assert_eq!(found["www.github.com"], Answer::Alias("github.com".into()));
-        assert_eq!(found["github.com"], Answer::Exists);
-        assert_eq!(found["no-such-name-sw.invalid"], Answer::Missing);
-    }
-
     #[test]
     fn s3_website_names_carry_a_region() {
         let chain = vec!["b.s3-website-eu-west-1.amazonaws.com".to_string()];
         assert_eq!(service_of(&chain), Some(("AWS S3 website", false)));
         assert_eq!(service_of(&["notgithub.io".to_string()]), None);
+        for name in [
+            "b.s3.amazonaws.com",
+            "b.s3.eu-west-1.amazonaws.com",
+            "s3-eu-west-1.amazonaws.com",
+        ] {
+            assert_eq!(
+                service_of(&[name.into()]),
+                Some(("AWS S3", false)),
+                "{name}"
+            );
+        }
+        for other in ["s3.example.net", "ec2-1.compute-1.amazonaws.com"] {
+            assert_eq!(service_of(&[other.into()]), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn who_could_create_a_missing_name() {
+        let answers = |missing: &[&str], there: &[&str]| -> BTreeMap<String, Answer> {
+            let missing = missing.iter().map(|n| (n.to_string(), Answer::Missing));
+            missing
+                .chain(there.iter().map(|n| (n.to_string(), Answer::Exists)))
+                .collect()
+        };
+        for (target, missing, there, claim) in [
+            // The whole domain is gone, also below a country's own endings.
+            (
+                "www.gone.net",
+                &["gone.net"][..],
+                &["net"][..],
+                Claim::Domain("gone.net".into()),
+            ),
+            (
+                "gone.co.uk",
+                &[],
+                &["co.uk", "uk"],
+                Claim::Domain("gone.co.uk".into()),
+            ),
+            // The partner is there; only their server is not.
+            (
+                "old.partner.com",
+                &[],
+                &["partner.com", "com"],
+                Claim::Unclear("partner.com".into()),
+            ),
+            (
+                "a.b.partner.com",
+                &["b.partner.com"],
+                &["partner.com", "com"],
+                Claim::Unclear("partner.com".into()),
+            ),
+            // DNS did not say, so nothing is claimed.
+            (
+                "www.gone.net",
+                &[],
+                &["net"],
+                Claim::Unclear("gone.net".into()),
+            ),
+            ("gone.net", &[], &[], Claim::Unclear("net".into())),
+            // An ending that nobody can register under.
+            (
+                "server.internal",
+                &["internal"],
+                &[],
+                Claim::Unclear("internal".into()),
+            ),
+        ] {
+            assert_eq!(
+                claim_of(target, &answers(missing, there)),
+                claim,
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_record_can_dangle() {
+        let dns = Fake(BTreeMap::from([
+            ("*.app.example.com", alias("gone.azurewebsites.net")),
+            ("gone.azurewebsites.net", Answer::Missing),
+            // A certificate for it, but no such record.
+            ("*.example.com", Answer::Missing),
+        ]));
+        let domain = Domain::parse("example.com").unwrap();
+        let names = ["*.app.example.com".to_string(), "*.example.com".to_string()];
+        let hints = check(&dns, &domain, &names).hints;
+        assert_eq!(hints.len(), 1);
+        assert!(hints["*.app.example.com"].is_claimable());
     }
 }

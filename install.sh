@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the newest subwatch for Linux, so that it runs from any terminal.
+# Installs the newest subwatch for Linux or macOS, so that it runs from any terminal.
 #   curl -fsSL https://raw.githubusercontent.com/Brutus1066/subwatch/main/install.sh | sh
 # It goes to ~/.local/bin, or to the folder in SUBWATCH_DIR. Run it again to update.
 set -eu
@@ -9,7 +9,11 @@ dir=${SUBWATCH_DIR:-$HOME/.local/bin}
 
 fail() { echo "error: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || fail "this installer is for Linux. Elsewhere: cargo install subwatch --locked"
+case $(uname -s) in
+  Linux) os=linux ;;
+  Darwin) os=macos ;;
+  *) fail "this installer is for Linux and macOS. Elsewhere: cargo install subwatch --locked" ;;
+esac
 case $(uname -m) in
   x86_64 | amd64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
@@ -28,7 +32,7 @@ fi
 tag=${latest##*/}
 case $tag in v[0-9]*) ;; *) fail "could not find the newest release" ;; esac
 
-file="subwatch-$tag-linux-$arch.tar.gz"
+file="subwatch-$tag-$os-$arch.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -48,7 +52,7 @@ fi
 
 tar xzf "$temp/$file" -C "$temp"
 mkdir -p "$dir"
-install -m 755 "$temp/subwatch-$tag-linux-$arch/subwatch" "$dir/subwatch"
+install -m 755 "$temp/subwatch-$tag-$os-$arch/subwatch" "$dir/subwatch"
 
 echo "Installed $("$dir/subwatch" --version) in $dir"
 case ":$PATH:" in

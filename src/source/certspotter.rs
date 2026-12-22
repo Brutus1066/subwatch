@@ -86,8 +86,7 @@ fn pages(
             return Ok(batch);
         };
         for issuance in page {
-            let issued = issuance["not_before"].as_str().unwrap_or("");
-            let old = since.is_some_and(|since| issued.get(..10).is_some_and(|day| day < since));
+            let old = super::is_before(issuance["not_before"].as_str(), since);
             for name in issuance["dns_names"].as_array().into_iter().flatten() {
                 if let Some(name) = name.as_str() {
                     batch.add_to(name, domain, old);

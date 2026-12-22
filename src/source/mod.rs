@@ -24,6 +24,13 @@ impl Source {
     }
 }
 
+/// Whether a certificate was issued before the day `since`. One without a
+/// date was not, so that its names are not kept quiet.
+fn is_before(issued: Option<&str>, since: Option<&str>) -> bool {
+    let day = issued.and_then(|time| time.get(..10));
+    matches!((day, since), (Some(day), Some(since)) if day < since)
+}
+
 /// What one source gave for one domain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Batch {

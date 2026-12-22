@@ -74,6 +74,7 @@ pub fn finding_json(finding: &Finding) -> Value {
         "target": finding.hint.target(),
         "chain": finding.hint.chain(),
         "service": finding.hint.service(),
+        "claimable": finding.hint.is_claimable(),
         "warning": finding.hint.text(),
         "new": finding.news,
     })
@@ -124,6 +125,10 @@ pub fn run_text(
             _ => {
                 let _ = writeln!(out, "{bold}{domain}{bold:#}  nothing new");
             }
+        }
+        if outcome.muted > 0 {
+            let dim = Style::new().dimmed();
+            let _ = writeln!(out, "  {dim}and {} muted{dim:#}", outcome.muted);
         }
         // Every dangling name, and other hints only for names new this run.
         for finding in takeovers.get(domain).into_iter().flatten() {
@@ -179,6 +184,7 @@ pub fn run_json(
                     State::NotChecked => "not_checked",
                 },
                 "first_look": o.first_look,
+                "muted": o.muted,
                 "found": o.found,
                 "new": o.new.iter().map(|row| {
                     let mut value = name_json(row);
@@ -267,9 +273,10 @@ pub fn names_json(rows: &[NameRow]) -> String {
 
 fn dns_json(dns: &Dns) -> Value {
     match dns {
-        Dns::Addresses(all) => json!({ "addresses": all, "wildcard": false }),
-        Dns::Wildcard(all) => json!({ "addresses": all, "wildcard": true }),
-        Dns::None => json!({ "addresses": [], "wildcard": false }),
+        Dns::Addresses(all) => json!({ "answered": true, "addresses": all, "wildcard": false }),
+        Dns::Wildcard(all) => json!({ "answered": true, "addresses": all, "wildcard": true }),
+        Dns::None => json!({ "answered": true, "addresses": [], "wildcard": false }),
+        Dns::Unknown => json!({ "answered": false, "addresses": [], "wildcard": false }),
     }
 }
 

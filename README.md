@@ -14,13 +14,13 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/Brutus1066/subwatch/main/install.ps1 | iex
 ```
 
-On Linux:
+On Linux and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Brutus1066/subwatch/main/install.sh | sh
 ```
 
-Both download the newest release, check its SHA-256 against the release's list, and put `subwatch` on your PATH so it runs from any terminal: `%LOCALAPPDATA%\Programs\subwatch` on Windows, `~/.local/bin` on Linux. Run them again to update. No administrator rights needed.
+Both download the newest release, check its SHA-256 against the release's list, and put `subwatch` on your PATH so it runs from any terminal: `%LOCALAPPDATA%\Programs\subwatch` on Windows, `~/.local/bin` on Linux and macOS. Run them again to update. No administrator rights needed.
 
 Every release file has a signed build attestation; with [`gh`](https://cli.github.com) you can check one with `gh attestation verify FILE --repo Brutus1066/subwatch`.
 
@@ -56,6 +56,20 @@ subwatch remove example.com
 
 `run`, `list`, `seen`, `scan` and `takeover` take `--json`.
 
+New means: a name subwatch has not recorded before, on a certificate issued since you started watching (with two days of slack). A name that shows up late on an older certificate is recorded without an alert.
+
+## Too many names
+
+Some sites get a certificate for every preview or pull request. Mute those:
+
+```sh
+subwatch mute '*.preview.example.com' 'pr-*.example.com'
+subwatch mute                     # show the patterns
+subwatch unmute 'pr-*.example.com'
+```
+
+`*` stands for anything, dots included. Muted names are still recorded, shown by `seen` and checked for takeovers; `run` says how many there were.
+
 ## Alerts
 
 ```sh
@@ -76,7 +90,7 @@ subwatch run --resolve            # add the IP addresses of new names
 subwatch run --only-live          # alert only for names with a DNS record
 ```
 
-Domains with wildcard DNS answer for any name, which is marked. With `--only-live`, a name without a record is held back and asked about again for 14 days, then dropped from the alerts. `subwatch seen` still shows it. Looking up names sends DNS queries for them.
+Domains with wildcard DNS answer for any name, which is marked. With `--only-live`, a name without a record is held back and asked about again for 14 days, then dropped from the alerts. `subwatch seen` still shows it. When DNS does not answer, nothing is dropped and `run` exits with `2`. Looking up names sends DNS queries for them.
 
 ## Takeover hints
 
@@ -89,11 +103,17 @@ A subdomain often points somewhere else: `shop.example.com` is an alias (a CNAME
 ```
 example.com  nothing new
   ! shop.example.com  POSSIBLE TAKEOVER: points to example-shop.azurewebsites.net (Azure App Service), which does not exist  (new)
+  ! old.example.com  BROKEN: points to web1.partner.example, which does not exist. A takeover is possible if others can create names under partner.example
   ? docs.example.com  points to example.github.io (GitHub Pages); check that it is still yours
 ```
 
-- `!` The chain ends in a name that does not exist, outside your domain. The warning goes to your alerts before the new names, and again only if it is fixed and comes back, or points somewhere else.
+- `! POSSIBLE TAKEOVER` The chain ends in a name that does not exist, at a service where anyone can create it, or under a domain that does not exist and may be free to register.
+- `! BROKEN` The chain ends in a name that does not exist, under a domain that somebody else runs. Mostly that is only a dead alias to clean up, but it may be a hosting service that is not on the list.
+
+  Both kinds of warning go to your alerts before the new names, and again only if the name is fixed and breaks again, or points somewhere else.
 - `?` The name points to a service such as GitHub Pages, S3 or Heroku, where DNS keeps answering after the site is gone. DNS cannot tell; open it and look. `run` shows these for new names only; `subwatch takeover` shows them all.
+
+Wildcard records (`*.example.com`) are checked too, and so are domains whose certificate logs could not be read in that run.
 
 It only asks DNS, through your system's resolver. It never visits the hosts. A lookup that fails changes nothing, so a bad resolver cannot repeat a warning or hide one that stands. The list of services comes from [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz).
 
@@ -103,10 +123,10 @@ It only asks DNS, through your system's resolver. It never visits the hosts. A l
 |------|---------|
 | 0 | nothing new |
 | 3 | new names |
-| 1 | a possible takeover: a name points to something that does not exist (`run --takeover`, `takeover`) |
+| 1 | a possible takeover or a broken alias: a name points to something that does not exist (`run --takeover`, `takeover`) |
 | 2 | a domain could not be checked (or only in part), DNS did not answer for some names, an alert was not delivered, or subwatch could not run |
 
-A possible takeover wins over everything else, and is `1` on every run until it is fixed, while the alert about it is sent once. Then `2`, because news from an incomplete check may not be all the news. `scan` exits with `0`, or `2` when no source answered in full; a source that failed is always written to standard error, also when the output goes to a file. These are the codes every Kindware tool uses.
+A takeover warning wins over everything else, and is `1` on every run until it is fixed, while the alert about it is sent once. Then `2`, because news from an incomplete check may not be all the news. `scan` exits with `0`, or `2` when no source answered in full; a source that failed is always written to standard error, also when the output goes to a file. These are the codes every Kindware tool uses.
 
 ## Scheduling
 
@@ -137,12 +157,12 @@ Someone on the network path to the crt.sh database could add or hide names in it
 - It sees names that got a certificate. Internal names without one are missed.
 - Logs lag, from minutes to hours.
 - A wildcard certificate hides the names under it.
-- Takeover hints come from DNS alone. A `?` needs a look, and some takeovers (for example of a deleted S3 bucket) show no sign in DNS at all.
+- Takeover hints come from DNS alone. A subdomain handed to name servers that no longer answer for it is reported as "DNS did not answer", not as a takeover. A `?` needs a look, and some takeovers (for example of a deleted S3 bucket) show no sign in DNS at all.
 - crt.sh and Cert Spotter are free services run by others. Be gentle: `watch` waits at least an hour.
 
 ## Your data
 
-Kept in one SQLite file: `%APPDATA%\kindware\subwatch\data\subwatch.db` on Windows, `~/.local/share/subwatch/subwatch.db` on Linux, or wherever `--db` or `SUBWATCH_DB` says. It holds your webhook addresses, so treat it as a password file. On Linux only you can read it. On Windows the default folder is your own; if you point `--db` at a shared folder, check who else can read it. subwatch talks to the sources above, your alert services, and your DNS resolver if you ask for lookups or takeover hints. Nothing else.
+Kept in one SQLite file: `%APPDATA%\kindware\subwatch\data\subwatch.db` on Windows, `~/.local/share/subwatch/subwatch.db` on Linux, `~/Library/Application Support/dev.kindware.subwatch/subwatch.db` on macOS, or wherever `--db` or `SUBWATCH_DB` says. It holds your webhook addresses, so treat it as a password file. On Linux and macOS only you can read it. On Windows the default folder is your own; if you point `--db` at a shared folder, check who else can read it. subwatch talks to the sources above, your alert services, and your DNS resolver if you ask for lookups or takeover hints. Nothing else.
 
 Only watch domains you own or are allowed to test.
 

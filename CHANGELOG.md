@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.0 - 2026-12-22
+
+- Fixed: `run --takeover` skipped every domain whose certificate logs could not be read in that
+  run, so a busy crt.sh also switched the takeover check off. The names known so far are now
+  always checked.
+- Fixed: "DNS did not answer" counted as "no DNS record". With `--only-live`, a name could be
+  dropped from the alerts because the resolver was down on the wrong day. The two are now kept
+  apart: nothing is dropped without an answer, and `run` says so and exits with `2`.
+- Fixed: a name that crt.sh shows late, on a certificate from before you started watching, was
+  reported as new. It is now recorded without an alert, as was already done for Cert Spotter.
+- Fixed: S3 buckets with a region in their address (`b.s3.eu-west-1.amazonaws.com`) were not
+  recognised.
+- Takeover warnings say why. POSSIBLE TAKEOVER is now only for a service where anyone can create
+  the missing name, or a domain that does not exist and may be free to register. A dead alias to
+  a name under someone else's domain is called BROKEN. Both are still alerts and exit with `1`.
+- Wildcard records are checked for takeovers, and 15 more services are known.
+- `subwatch mute PATTERN` for sites with a certificate for every preview: such names are recorded
+  and not reported. `unmute` and `mute` without a pattern go with it.
+- `--json`: `muted` for each domain, `claimable` for each takeover hint, `answered` for DNS.
+- Ready-made files and an installer for macOS.
+
+Exit codes and the data file have not changed: 0.3 can still open the file, without the muting.
+
 ## 0.3.0 - 2026-12-21
 
 - Exit codes follow the Kindware contract: `0` nothing new, `3` new names, `1` a possible

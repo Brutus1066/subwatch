@@ -19,11 +19,12 @@ const WAITS: [Duration; 2] = if cfg!(test) {
     [Duration::from_secs(5), Duration::from_secs(20)]
 };
 
-/// `history` asks for expired certificates too, which a first look needs so
-/// that old names are not later taken for new ones.
-pub fn website(web: &dyn Web, domain: &Domain, history: bool) -> Result<Batch, String> {
+/// Without `since`, expired certificates are asked for too, which a first look
+/// needs so that old names are not later taken for new ones. With it (a day,
+/// `YYYY-MM-DD`), names only on certificates issued before go to `Batch::old`.
+pub fn website(web: &dyn Web, domain: &Domain, since: Option<&str>) -> Result<Batch, String> {
     let mut url = format!("https://crt.sh/?q=%25.{domain}&output=json&deduplicate=Y");
-    if !history {
+    if since.is_some() {
         url.push_str("&exclude=expired");
     }
     let reply = get_patiently(web, &url, &[("Accept", "application/json")], &WAITS)?;
@@ -45,12 +46,14 @@ pub fn website(web: &dyn Web, domain: &Domain, history: bool) -> Result<Batch, S
         ..Batch::default()
     };
     for row in rows {
+        let old = super::is_before(row["not_before"].as_str(), since);
         for field in ["common_name", "name_value"] {
             if let Some(text) = row[field].as_str() {
-                batch.add(text, domain);
+                batch.add_to(text, domain, old);
             }
         }
     }
+    batch.settle();
     Ok(batch)
 }
 
@@ -58,7 +61,7 @@ pub fn website(web: &dyn Web, domain: &Domain, history: bool) -> Result<Batch, S
 /// an unencrypted connection, because crt.sh offers no other; a changed
 /// answer could at worst hide or add names, which the website and Cert
 /// Spotter would contradict later.
-pub fn database(domain: &Domain, history: bool) -> Result<Batch, String> {
+pub fn database(domain: &Domain, since: Option<&str>) -> Result<Batch, String> {
     let mut config = postgres::Config::new();
     config
         .host("crt.sh")
@@ -73,7 +76,7 @@ pub fn database(domain: &Domain, history: bool) -> Result<Batch, String> {
     // The simple protocol, because crt.sh sits behind a connection pooler
     // that does not keep prepared statements.
     let messages = client
-        .simple_query(&query(domain, history))
+        .simple_query(&query(domain, since.is_none()))
         .map_err(|e| format!("the crt.sh database refused the search ({})", short(&e)))?;
     let mut batch = Batch::default();
     let mut rows = 0;
@@ -82,9 +85,10 @@ pub fn database(domain: &Domain, history: bool) -> Result<Batch, String> {
             && let Some(text) = row.get(0)
         {
             rows += 1;
-            batch.add(text, domain);
+            batch.add_to(text, domain, super::is_before(row.get(1), since));
         }
     }
+    batch.settle();
     finish(&mut batch, rows);
     Ok(batch)
 }
@@ -114,10 +118,11 @@ fn query(domain: &Domain, history: bool) -> String {
         " AND coalesce(x509_notAfter(cai.CERTIFICATE), 'infinity'::timestamp) >= now() AT TIME ZONE 'UTC'"
     };
     format!(
-        "SELECT DISTINCT cai.NAME_VALUE FROM certificate_and_identities cai \
+        "SELECT cai.NAME_VALUE, max(x509_notBefore(cai.CERTIFICATE)) FROM certificate_and_identities cai \
          WHERE plainto_tsquery('certwatch', '{d}') @@ identities(cai.CERTIFICATE) \
          AND cai.NAME_VALUE ILIKE '%.{d}' \
-         AND cai.NAME_TYPE IN ('2.5.4.3', 'san:dNSName'){current} LIMIT {LIMIT}"
+         AND cai.NAME_TYPE IN ('2.5.4.3', 'san:dNSName'){current} \
+         GROUP BY cai.NAME_VALUE LIMIT {LIMIT}"
     )
 }
 
@@ -158,7 +163,7 @@ mod tests {
             r#"[{"common_name":"www.example.com","name_value":"www.example.com\nAPI.example.com\n*.dev.example.com\nexample.net"},
                 {"common_name":"mail.example.com","name_value":"mail.example.com"}]"#,
         );
-        let batch = website(&web, &domain(), false).unwrap();
+        let batch = website(&web, &domain(), Some("2026-12-01")).unwrap();
         let names: Vec<_> = batch.names.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
@@ -174,12 +179,34 @@ mod tests {
     }
 
     #[test]
+    fn a_name_on_an_old_certificate_only_is_not_news() {
+        let web = Fake::default();
+        let rows = r#"[{"name_value":"late.example.com","not_before":"2026-11-02T08:00:00"},
+            {"name_value":"both.example.com","not_before":"2026-11-02T08:00:00"},
+            {"name_value":"both.example.com\nnew.example.com","not_before":"2026-12-05T08:00:00"},
+            {"name_value":"undated.example.com"}]"#;
+        web.answer("https://crt.sh/", 200, rows);
+        web.answer("https://crt.sh/", 200, rows);
+        let names = |set: &std::collections::BTreeSet<crate::name::Found>| {
+            set.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        };
+        let batch = website(&web, &domain(), Some("2026-12-01")).unwrap();
+        assert_eq!(
+            names(&batch.names),
+            ["both.example.com", "new.example.com", "undated.example.com"]
+        );
+        assert_eq!(names(&batch.old), ["late.example.com"]);
+        let first = website(&web, &domain(), None).unwrap();
+        assert_eq!((first.names.len(), first.old.len()), (4, 0));
+    }
+
+    #[test]
     fn an_error_page_is_an_error_not_an_empty_list() {
         let web = Fake::default();
         web.answer("https://crt.sh/", 200, "<html>502 Bad Gateway</html>");
-        assert!(website(&web, &domain(), true).is_err());
+        assert!(website(&web, &domain(), None).is_err());
         web.answer("https://crt.sh/", 404, "");
-        assert!(website(&web, &domain(), true).is_err());
+        assert!(website(&web, &domain(), None).is_err());
     }
 
     #[test]
